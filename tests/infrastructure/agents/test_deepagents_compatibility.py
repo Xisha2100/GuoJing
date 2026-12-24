@@ -18,6 +18,7 @@ from guojing.application.agent.ports import SandboxHandle
 from guojing.application.agent.usage import ModelUsage, current_usage
 from guojing.core.config import GuidanceEngine
 from guojing.domain.agent_guidance import AgentSession, AgentSessionStatus, GuidanceStatus
+from guojing.domain.guidance_policy import safety_stop
 from guojing.infrastructure.agents.deep_guidance_agent import DeepGuidanceAgent
 
 CANDIDATE: dict[str, Any] = {
@@ -230,6 +231,19 @@ async def test_installed_graph_has_only_allowed_tools_and_counts_every_call(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("engine", list(GuidanceEngine))
+async def test_legacy_stored_sensitive_goal_never_reaches_a_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, engine: GuidanceEngine
+) -> None:
+    script = Script(monkeypatch)
+    decision, usage = await run_agent(engine, tmp_path, "转账给别人")
+    assert decision == safety_stop()
+    assert usage.calls == 0
+    assert not script.calls
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("stage", ["GuidanceCandidateOutput", "GuidanceReviewOutput"])
 @pytest.mark.parametrize("tool", ["execute", "read_file", "write_file", "task", "future_tool"])
 async def test_unadvertised_tools_are_rejected_without_effects(
@@ -297,6 +311,40 @@ async def test_unsafe_or_mismatched_reviews_never_reach_display(
     decision, _ = await run_agent(engine, tmp_path)
     assert decision.status is GuidanceStatus.CANNOT_DETERMINE
     assert decision.target is None
+    assert decision.safety_stop is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", list(GuidanceEngine))
+@pytest.mark.parametrize("stage", ["candidate", "review"])
+async def test_risk_stops_both_engines_without_showing_or_revising_the_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, engine: GuidanceEngine, stage: str
+) -> None:
+    script = Script(monkeypatch)
+    if stage == "candidate":
+        script.candidate.update(instruction="输入密码", confidence=0.3)
+    else:
+        script.reviews = [{"approved": False, "issue": "risk"}]
+    decision, usage = await run_agent(engine, tmp_path)
+    assert decision == safety_stop()
+    assert usage.revisions == 0
+    if engine is GuidanceEngine.BOUNDED:
+        assert usage.calls == (1 if stage == "candidate" else 2)
+    else:
+        assert usage.calls == (3 if stage == "candidate" else 4)
+
+
+@pytest.mark.asyncio
+async def test_legacy_cannot_rewrite_a_safety_veto_as_an_ordinary_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    script = Script(monkeypatch)
+    script.reviews = [{"approved": False, "issue": "risk"}]
+    script.change_final = True
+    decision, usage = await run_agent(GuidanceEngine.LEGACY_HARDENED, tmp_path)
+    assert decision == safety_stop()
+    assert usage.calls == 4
+    assert "GuidanceDecisionOutput" not in script.calls
 
 
 @pytest.mark.asyncio

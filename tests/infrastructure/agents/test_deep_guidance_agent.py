@@ -1,11 +1,10 @@
-from typing import Any, cast
+from typing import Any
 
 import pytest
 from deepagents.backends.protocol import FileUploadResponse
-from tests.infrastructure.agents.test_deepagents_compatibility import agent
+from tests.infrastructure.agents.test_deepagents_compatibility import agent, session
 
 from guojing.core.config import GuidanceEngine
-from guojing.domain.agent_guidance import AgentSession
 from guojing.infrastructure.agents.outputs import GuidanceDecisionOutput, TargetOutput
 
 
@@ -55,7 +54,7 @@ async def test_invalid_upload_never_starts_model(
     )
     with pytest.raises((ValueError, RuntimeError)):
         await agent(GuidanceEngine.LEGACY_HARDENED).analyze(
-            session=cast(AgentSession, None),
+            session=session(),
             history=[],
             screenshot=b"image-bytes",
             image_media_type="image/gif" if failure == "media_type" else "image/jpeg",

@@ -10,7 +10,11 @@ class Base(DeclarativeBase):
     """Declarative metadata used by Alembic, not runtime create_all."""
 
 
-class AgentSessionRecord(Base):
+class LegacyBase(DeclarativeBase):
+    """Historical SQL adapter only. Excluded from the family schema and Alembic metadata."""
+
+
+class AgentSessionRecord(LegacyBase):
     __tablename__ = "agent_sessions"
     __table_args__ = (Index("ix_agent_session_expires_at", "expires_at"),)
 
@@ -28,7 +32,7 @@ class AgentSessionRecord(Base):
     device_id: Mapped[str | None] = mapped_column(String(36), index=True, nullable=True)
 
 
-class AgentRunRecord(Base):
+class AgentRunRecord(LegacyBase):
     __tablename__ = "agent_runs"
     __table_args__ = (
         UniqueConstraint("session_id", "client_turn_id", name="uq_agent_run_session_turn"),
@@ -61,7 +65,7 @@ class AgentRunRecord(Base):
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class GuidanceStepRecord(Base):
+class GuidanceStepRecord(LegacyBase):
     __tablename__ = "guidance_steps"
     __table_args__ = (
         UniqueConstraint("session_id", "step_number", name="uq_guidance_step_number"),

@@ -1,30 +1,73 @@
-# Render API_DOMAIN with deploy/install-ingress.sh after obtaining a certificate.
-server {
-    listen 80;
-    server_name API_DOMAIN;
-    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; }
-    location / { return 301 https://$host$request_uri; }
+# Included at http scope on the dedicated family host.
+map $ssl_client_serial $guojing_installation {
+    default "";
+    include /etc/guojing/clients.map;
 }
+limit_req_zone $binary_remote_addr zone=family_requests:1m rate=8r/s;
+limit_conn_zone $binary_remote_addr zone=family_connections:1m;
+upstream guojing_api {
+    server unix:/run/guojing/api.sock;
+}
+
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_reject_handshake on;
+    access_log off;
+    error_log /dev/null crit;
+    return 444;
+}
+
 server {
     listen 443 ssl;
+    listen [::]:443 ssl;
     server_name API_DOMAIN;
     ssl_certificate /etc/letsencrypt/live/API_DOMAIN/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/API_DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_client_certificate /etc/guojing/client-ca.pem;
+    ssl_verify_client on;
+    ssl_verify_depth 1;
+    ssl_session_cache off;
+    ssl_session_tickets off;
+    keepalive_time 3m;
+    keepalive_timeout 15s;
+    keepalive_requests 50;
     client_max_body_size 12m;
     client_body_timeout 30s;
+    # The nginx systemd unit mounts this tree as bounded, non-swappable tmpfs.
+    client_body_temp_path /var/lib/nginx/guojing-body;
+    proxy_temp_path /var/lib/nginx/guojing-proxy;
     access_log off;
-    error_log /var/log/nginx/guojing-error.log warn;
+    error_log /dev/null crit;
     add_header Strict-Transport-Security "max-age=31536000" always;
-    location ^~ /internal/ { return 404; }
-    location / {
-        proxy_pass http://127.0.0.1:8000;
+
+    error_page 495 496 403 = @installation_denied;
+    location @installation_denied {
+        default_type application/json;
+        add_header X-Guojing-Error installation_denied always;
+        add_header Cache-Control no-store always;
+        return 403 '{"detail":{"code":"installation_denied"}}';
+    }
+    if ($ssl_client_verify != SUCCESS) { return 403; }
+    if ($guojing_installation = "") { return 403; }
+
+    location ~ ^/api/v1/(devices/activate$|agent/) {
+        # No query strings, escaped paths or path normalization in this protocol.
+        if ($request_uri != $uri) { return 404; }
+        limit_req zone=family_requests burst=12 nodelay;
+        limit_conn family_connections 12;
+        limit_req_status 429;
+        limit_conn_status 429;
+        proxy_pass http://guojing_api;
         proxy_http_version 1.1;
         proxy_set_header Connection "";
         proxy_set_header Host $host;
-        # Overwrite client-supplied forwarding headers so IP limits cannot be spoofed.
+        proxy_set_header X-Guojing-Installation $guojing_installation;
         proxy_set_header X-Forwarded-For $remote_addr;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_ignore_headers X-Accel-Redirect;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_cache off;
@@ -33,4 +76,5 @@ server {
         proxy_send_timeout 35s;
         proxy_next_upstream off;
     }
+    location / { return 404; }
 }

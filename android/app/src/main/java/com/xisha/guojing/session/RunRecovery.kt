@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.withTimeout
 
+internal class MissingTurn : Exception()
+
 /** Read-only recovery. It never cancels a found run, uploads, or requests a screenshot. */
 internal class RunRecovery(private val repository: AgentRepository) {
     suspend fun findPending(session: StoredAgentSession): AgentRunSnapshot? {
@@ -27,25 +29,33 @@ internal class RunRecovery(private val repository: AgentRepository) {
             currentCoroutineContext().ensureActive()
             validate(snapshot, session, session.currentRunId ?: snapshot.runId)
         } catch (error: AgentHttpException) {
-            if (error.statusCode == 404) null else throw error
+            if (session.currentRunId == null && error.statusCode == 404 && error.code == "turn_not_found") {
+                null
+            } else throw error
         }
     }
 
     suspend fun findUploaded(session: StoredAgentSession, turnId: UUID): AgentRunSnapshot {
-        val snapshot = repository.getTurn(
-            AgentSessionHandle(session.sessionId, session.accessToken), turnId,
-        )
+        val snapshot = try {
+            repository.getTurn(AgentSessionHandle(session.sessionId, session.accessToken), turnId)
+        } catch (error: AgentHttpException) {
+            if (error.statusCode == 404 && error.code == "turn_not_found") throw MissingTurn()
+            throw error
+        }
         currentCoroutineContext().ensureActive()
         return validate(snapshot, session, snapshot.runId)
     }
 
-    suspend fun resume(session: StoredAgentSession, runId: UUID): AgentRunSnapshot =
-        withTimeout(WAIT_MILLIS) {
-            val current = validate(repository.getRun(runId, session.accessToken), session, runId)
-            if (current.status.isTerminal) current else awaitTerminal(
-                session, runId, session.eventsEndpoint ?: "/api/v1/agent/runs/$runId/events",
-            )
-        }
+    suspend fun resume(
+        session: StoredAgentSession,
+        runId: UUID,
+        known: AgentRunSnapshot? = null,
+    ): AgentRunSnapshot = withTimeout(WAIT_MILLIS) {
+        val current = validate(known ?: repository.getRun(runId, session.accessToken), session, runId)
+        if (current.status.isTerminal) current else awaitTerminal(
+            session, runId, session.eventsEndpoint ?: "/api/v1/agent/runs/$runId/events",
+        )
+    }
 
     suspend fun awaitTerminal(
         session: StoredAgentSession,
@@ -86,7 +96,7 @@ internal class RunRecovery(private val repository: AgentRepository) {
         }
     }
 
-    private fun isTerminalError(error: Exception) = error is AgentProtocolException ||
+    private fun isTerminalError(error: Exception) = error.isTlsFailure() || error is AgentProtocolException ||
         (error is AgentHttpException && error.statusCode in setOf(401, 403, 404))
 
     private fun validate(

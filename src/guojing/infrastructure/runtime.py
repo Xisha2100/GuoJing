@@ -5,12 +5,15 @@ import shutil
 from pathlib import Path
 from typing import IO
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.engine import make_url
 
 from guojing.infrastructure.persistence.database import Database
+from guojing.infrastructure.persistence.models import Base
 
-SCHEMA_HEAD = "20260927_13"
+SCHEMA_HEAD = "20261219_14"
+API_SOCKET = Path("/run/guojing/api.sock")
+CLIENT_MAP = Path("/etc/guojing/clients.map")
 
 
 class ProcessLease:
@@ -48,7 +51,9 @@ def database_ready(
         connection.execute(text("SELECT 1"))
         if check_schema:
             return (
-                connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
+                set(inspect(connection).get_table_names())
+                == {*Base.metadata.tables, "alembic_version"}
+                and connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
                 == SCHEMA_HEAD
             )
     return True

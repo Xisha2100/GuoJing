@@ -4,6 +4,14 @@
 !.env.example
 *.key
 *.pem
+*.csr
+*.crt
+*.p12
+*.pfx
+clients.map
+ledger.json
+ledger.json.new
+clients.map.new
 *.jks
 *.keystore
 local.properties

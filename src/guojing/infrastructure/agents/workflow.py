@@ -18,7 +18,7 @@ from guojing.domain.agent_guidance import AgentSession, GuidanceDecision, Guidan
 from guojing.domain.guidance_policy import (
     accept_reviewed_candidate,
     can_revise,
-    candidate_is_safe,
+    candidate_rejection,
     cannot_determine,
 )
 from guojing.infrastructure.agents.harness import (
@@ -109,9 +109,10 @@ async def bounded_guidance(
             usage=usage,
         )
         candidate = output.candidate()
-        if not candidate_is_safe(candidate, threshold=threshold):
+        rejection = candidate_rejection(candidate, threshold=threshold)
+        if rejection is not None:
             usage.rejection = "candidate_policy"
-            return cannot_determine()
+            return rejection
         review = await invoke_stage(
             model,
             GuidanceReviewOutput,

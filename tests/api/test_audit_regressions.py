@@ -33,7 +33,7 @@ def test_session_creation_is_rate_limited(agent_client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sqlite_writer_wait_leaves_api_event_loop_responsive(tmp_path: Path) -> None:
+async def test_sqlite_writer_does_not_block_in_memory_session_creation(tmp_path: Path) -> None:
     import asyncio
 
     import httpx
@@ -75,12 +75,9 @@ async def test_sqlite_writer_wait_leaves_api_event_loop_responsive(tmp_path: Pat
                     )
                 )
                 try:
-                    await asyncio.sleep(0.05)
-                    assert not pending.done()
                     assert (await asyncio.wait_for(client.get("/health"), 0.5)).status_code == 200
+                    assert (await asyncio.wait_for(pending, 1)).status_code == 201
                 finally:
                     writer.rollback()
-                    result = await pending
-                assert result.status_code == 201
     finally:
         database.dispose()

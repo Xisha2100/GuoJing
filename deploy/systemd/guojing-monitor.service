@@ -1,5 +1,5 @@
 [Unit]
-Description=GuoJing service, capacity, analysis and backup alarms
+Description=GuoJing service, capacity and analysis alarms
 After=network-online.target
 [Service]
 Type=oneshot
@@ -15,4 +15,5 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/guojing/data
+ReadWritePaths=/var/lib/guojing/family
+MemorySwapMax=0

@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.xisha.guojing.session.AgentSessionPort
+import com.xisha.guojing.session.PairingDocuments
 import com.xisha.guojing.session.ClientPhase
 import com.xisha.guojing.session.InvitationSaveResult
 import kotlinx.coroutines.CancellationException
@@ -31,6 +32,38 @@ class AgentViewModel(private val controller: AgentSessionPort) : ViewModel() {
         }
     }
 
+    fun exportRequest(documents: PairingDocuments, destination: String) = pairingOperation(
+        "申请已保存。请与家人当面核对编号和公钥指纹。",
+        "未能导出申请。请检查本机存储与配对资料。",
+    ) {
+        documents.writeRequest(destination, checkNotNull(controller.exportPairingRequest()))
+    }
+
+    fun importCertificate(documents: PairingDocuments, source: String) = pairingOperation(
+        "已导入这台手机的配对证书。",
+        "证书未导入。请家人核对本机申请、签发机构和有效期。",
+    ) {
+        check(controller.importPairingCertificate(documents.readCertificate(source)))
+    }
+
+    private fun pairingOperation(success: String, failure: String, action: suspend () -> Unit) {
+        val state = mutableUiState.value
+        if (state.hasSession || state.invitationSaving || state.pairingBusy) return
+        mutableUiState.update { it.copy(pairingBusy = true, pairingMessage = null) }
+        viewModelScope.launch {
+            try {
+                action()
+                mutableUiState.update { it.copy(pairingMessage = success) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                mutableUiState.update { it.copy(pairingMessage = failure) }
+            } finally {
+                mutableUiState.update { it.copy(pairingBusy = false) }
+            }
+        }
+    }
+
     fun setInvitationDraft(value: String) {
         if (!mutableUiState.value.canEditInvitation) return
         mutableUiState.update {
@@ -40,7 +73,12 @@ class AgentViewModel(private val controller: AgentSessionPort) : ViewModel() {
 
     fun setInvitationExpanded(expanded: Boolean) {
         if (!mutableUiState.value.canEditInvitation) return
-        mutableUiState.update { it.copy(invitationExpanded = expanded, invitationSaved = false) }
+        mutableUiState.update {
+            it.copy(
+                invitationExpanded = expanded, invitationSaved = false, invitationError = null,
+                invitationDraft = if (expanded) it.invitationDraft else "",
+            )
+        }
     }
 
     fun saveInvitation() {

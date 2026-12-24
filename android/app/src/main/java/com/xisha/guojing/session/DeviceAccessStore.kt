@@ -14,11 +14,10 @@ interface DeviceAccessStore {
     suspend fun save(value: DeviceAccess)
 }
 
-fun invitedInstallation(invitation: String): DeviceAccess {
-    require(invitation.matches(Regex("[A-Za-z0-9_-]{32,128}"))) { "邀请码格式不正确" }
+internal fun newInstallation(): DeviceAccess {
     val secret = ByteArray(32).also { SecureRandom().nextBytes(it) }
     return try {
-        DeviceAccess(UUID.randomUUID(), Base64.getUrlEncoder().withoutPadding().encodeToString(secret), invitation)
+        DeviceAccess(UUID.randomUUID(), Base64.getUrlEncoder().withoutPadding().encodeToString(secret), invitation = null)
     } finally {
         secret.fill(0)
     }
@@ -38,6 +37,8 @@ class EncryptedDeviceAccessStore(context: Context) : DeviceAccessStore {
                 root["invitation"]?.jsonPrimitive?.contentOrNull,
                 root["device_id"]?.jsonPrimitive?.contentOrNull?.let(UUID::fromString),
                 root["expires_at"]?.jsonPrimitive?.contentOrNull,
+                root["certificate"]?.jsonPrimitive?.contentOrNull,
+                root["activation_pending"]?.jsonPrimitive?.boolean ?: false,
             )
         }.getOrElse {
             check(preferences.edit().remove("credential").commit())
@@ -52,6 +53,8 @@ class EncryptedDeviceAccessStore(context: Context) : DeviceAccessStore {
             put("invitation", value.invitation)
             put("device_id", value.deviceId?.toString())
             put("expires_at", value.expiresAt)
+            put("certificate", value.certificate)
+            put("activation_pending", value.activationPending)
         }.toString()
         check(preferences.edit().putString("credential", cipher.encrypt(json)).commit())
     }

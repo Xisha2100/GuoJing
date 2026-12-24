@@ -9,6 +9,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
 from guojing.application.agent.usage import ModelUsage
+from guojing.domain.guidance_policy import candidate_requires_stop, review_requires_stop
 from guojing.infrastructure.agents.harness import GuidanceRejected, GuidanceToolGuard
 from guojing.infrastructure.agents.outputs import (
     GuidanceCandidateOutput,
@@ -16,6 +17,10 @@ from guojing.infrastructure.agents.outputs import (
     GuidanceReviewOutput,
     UiAnalysisOutput,
 )
+
+
+class SafetyStopRequired(GuidanceRejected):
+    """A risky proposal or review must stop the graph before any further model call."""
 
 
 class FixedDelegationGuard(GuidanceToolGuard):
@@ -60,6 +65,8 @@ class FixedDelegationGuard(GuidanceToolGuard):
         self.seen_ids.add(call_id)
         if self.completed == 1:
             self.candidate = GuidanceCandidateOutput.model_validate_json(description)
+            if candidate_requires_stop(self.candidate.candidate()):
+                raise SafetyStopRequired("candidate_policy")
             if self.analysis is None:
                 raise GuidanceRejected("missing_analysis")
             description = json.dumps(
@@ -82,6 +89,8 @@ class FixedDelegationGuard(GuidanceToolGuard):
             self.analysis = UiAnalysisOutput.model_validate_json(message.content)
         else:
             self.review = GuidanceReviewOutput.model_validate_json(message.content)
+            if review_requires_stop(self.review.to_domain()):
+                raise SafetyStopRequired("review_policy")
             if (
                 self.candidate is None
                 or self.review.candidate_digest != self.candidate.candidate().digest

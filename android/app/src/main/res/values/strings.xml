@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">老牌子</string>
+    <string name="goal_target">当前应用：%1$s</string>
     <string name="accessibility_service_label">老牌子界面指引</string>
-    <string name="accessibility_service_description">仅在你点击悬浮按钮后截取当前目标应用画面并发送到已配置的智能体服务，以生成单步位置指引。不会自动点击或操作手机。</string>
+    <string name="accessibility_service_description">点“帮我”不会截图。确认开始指引或主动请求新一步时，老牌子才会截取并上传当前屏幕，告诉你下一步怎么做。请避开隐私和支付页面。老牌子不会替你操作手机。</string>
 </resources>

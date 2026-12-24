@@ -17,9 +17,6 @@ def test_pause_grace_expiry_and_recovery(tmp_path: Path, monkeypatch: pytest.Mon
     metrics = {"dependencies_ready": True, "accepting": False, "consecutive_failures": 0}
     client = MagicMock()
     client.__enter__.return_value.get.return_value.json.return_value = metrics
-    with db.new_session() as session:
-        session.add(OperationsRecord(key="backup_success_at", value=datetime.now(UTC).isoformat()))
-        session.commit()
     try:
         with (
             patch("guojing.operations.monitor.httpx.Client", return_value=client),

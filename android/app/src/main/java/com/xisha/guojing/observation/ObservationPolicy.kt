@@ -12,6 +12,16 @@ internal object ObservationPolicy {
         return false
     }
 
+    // Android can keep a detached accessibility window in its metadata for several frames.
+    // Wait only for its removal, never waive the subsequent full-screen check.
+    suspend fun awaitOverlayRemoval(hasOverlay: () -> Boolean): Boolean {
+        repeat(12) {
+            if (!hasOverlay()) return true
+            delay(50)
+        }
+        return !hasOverlay()
+    }
+
     fun invalidates(targetEvent: Boolean, pageChanged: Boolean, geometryChanged: Boolean): Boolean =
         geometryChanged || (targetEvent && pageChanged)
 

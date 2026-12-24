@@ -85,3 +85,9 @@ def test_settings_load_local_file_but_environment_wins(
     assert settings.deepseek_api_key is not None
     assert settings.deepseek_api_key.get_secret_value() == "sk-from-local-file"
     assert settings.agent_max_concurrency == 3
+
+
+def test_legacy_ttl_is_capped_and_deployed_capacity_cannot_exceed_two() -> None:
+    assert Settings(_env_file=None, agent_session_ttl_hours=24).agent_session_ttl_hours == 1
+    with pytest.raises(ValidationError, match="two devices"):
+        Settings(_env_file=None, environment="production", device_maximum=3)

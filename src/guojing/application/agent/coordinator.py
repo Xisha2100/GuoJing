@@ -11,10 +11,16 @@ from uuid import UUID
 
 from guojing.application.agent.io import run_db
 from guojing.application.agent.ports import SandboxRegistry, VisualGuidanceAgent
-from guojing.application.agent.service import AgentService
+from guojing.application.agent.service import AgentService, AgentSessionClosed
 from guojing.application.agent.usage import ModelCallLimit, ModelUsage, current_usage
 from guojing.application.device_access import DeviceAccessService
-from guojing.domain.agent_guidance import AgentRun, AgentRunStatus, AgentSession
+from guojing.domain.agent_guidance import (
+    SAFETY_STOP_CODE,
+    AgentRun,
+    AgentRunStatus,
+    AgentSession,
+    GuidanceStatus,
+)
 from guojing.domain.device_access import AccessDenied
 from guojing.domain.guidance_policy import prevent_unsupported_repeat
 
@@ -29,7 +35,6 @@ class AgentQueueFull(RuntimeError):
 @dataclass(slots=True)
 class PendingAgentRun:
     run: AgentRun
-    session: AgentSession
     screenshot: bytearray
     deadline: float
     expiry_handle: asyncio.TimerHandle | None = None
@@ -114,6 +119,7 @@ class AgentRunCoordinator:
         self._workers: list[asyncio.Task[None]] = []
         self._active: dict[UUID, asyncio.Task[None]] = {}
         self._active_sessions: dict[UUID, UUID] = {}
+        self._settled: set[UUID] = set()
         self._session_locks: dict[UUID, asyncio.Lock] = {}
         self._events: dict[UUID, set[asyncio.Event]] = {}
         self._maintenance: asyncio.Task[None] | None = None
@@ -159,6 +165,7 @@ class AgentRunCoordinator:
         self._stopping = False
         if self._access:
             await run_db(self._access.recover)
+            await run_db(self._access.purge_expired)
         await run_db(self._service.fail_incomplete_runs)
         self._workers = [
             asyncio.create_task(self._worker(), name=f"agent-worker-{index}")
@@ -168,6 +175,9 @@ class AgentRunCoordinator:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._service.clear_sessions()
+        for run_id in self._events:
+            self._notify(run_id)
         for item in list(self._queue.items):
             if item not in self._queue.items:
                 continue
@@ -175,6 +185,11 @@ class AgentRunCoordinator:
             try:
                 await self._fail(item.run.run_id, "server_restarted", retryable=True)
                 await self._finish(item.run.run_id)
+            except Exception:
+                # A broken quota store must not prevent erasure of the remaining
+                # screenshots. Startup recovery owns any unsettled reservations.
+                self._cleanup_failed = True
+                logger.error("shutdown_settlement_failed")
             finally:
                 self._queue.task_done()
         tasks = list(self._active.values()) + self._workers
@@ -185,6 +200,7 @@ class AgentRunCoordinator:
         await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(*self._expiry_tasks, return_exceptions=True)
         self._workers.clear()
+        self._service.clear_sessions()
         self._events.clear()
         self._session_locks.clear()
         try:
@@ -196,8 +212,11 @@ class AgentRunCoordinator:
     async def submit(self, *, run: AgentRun, session: AgentSession, screenshot: bytes) -> None:
         if not self.ready or self._queue.full():
             raise AgentQueueFull("queue_full")
+        if session.session_id != run.session_id:
+            raise AgentSessionClosed("agent session is not active")
+        self._service.accept_submission(run)
         item = PendingAgentRun(
-            run, session, bytearray(screenshot), monotonic() + self._queue_timeout_seconds
+            run, bytearray(screenshot), monotonic() + self._queue_timeout_seconds
         )
         try:
             self._queue.put_nowait(item)
@@ -238,7 +257,7 @@ class AgentRunCoordinator:
                 finally:
                     self._queue.task_done()
         task = self._active.get(run.run_id)
-        if task is not None and (not task.cancelling()):
+        if task is not None and run.run_id not in self._settled and not task.cancelling():
             task.cancel()
         self._notify(run.run_id)
         return updated
@@ -266,46 +285,63 @@ class AgentRunCoordinator:
                 if not listeners:
                     self._events.pop(run_id, None)
 
-    async def destroy_session(self, session_id: UUID) -> None:
+    async def destroy_session(self, session_id: UUID, *, keep_run: UUID | None = None) -> None:
         for item in list(self._queue.items):
-            if item.session.session_id == session_id:
+            if item.run.session_id == session_id:
                 await self.cancel(item.run)
         tasks = []
         for run_id, active_session in list(self._active_sessions.items()):
-            if active_session == session_id:
+            if active_session == session_id and run_id != keep_run:
                 task = self._active.get(run_id)
                 if task:
-                    task.cancel()
+                    if run_id not in self._settled and not task.cancelling():
+                        task.cancel()
+                    self._notify(run_id)
                     tasks.append(task)
         await asyncio.gather(*tasks, return_exceptions=True)
-        self._session_locks.pop(session_id, None)
+        if keep_run is None:
+            self._session_locks.pop(session_id, None)
 
     async def _maintain(self) -> None:
         next_retention = monotonic() + 60
         while True:
             await asyncio.sleep(min(1, self._queue_timeout_seconds))
-            for item in list(self._queue.items):
-                if item.deadline <= monotonic():
-                    await self._expire_queued(item)
-                elif not await self._session_allowed(item.session):
-                    await self.cancel(item.run)
-            for run_id, session_id in list(self._active_sessions.items()):
-                session = await run_db(self._service.get_session, session_id)
-                if session is None or not await self._session_allowed(session):
-                    run = await run_db(self._service.get_run, run_id)
-                    if run:
-                        await self.cancel(run)
+            await self._check_inflight()
             if monotonic() >= next_retention:
                 for session_id in await run_db(self._service.purge_expired):
-                    self._session_locks.pop(session_id, None)
+                    await self.destroy_session(session_id)
+                if self._access:
+                    await run_db(self._access.purge_expired)
                 next_retention = monotonic() + 60
 
+    async def _check_inflight(self) -> None:
+        for item in list(self._queue.items):
+            if item.deadline <= monotonic():
+                await self._expire_queued(item)
+                continue
+            session = await run_db(self._service.get_session, item.run.session_id)
+            if session is None or not await self._session_allowed(session):
+                await self.cancel(item.run)
+        for run_id, session_id in list(self._active_sessions.items()):
+            if run_id in self._settled:
+                continue
+            session = await run_db(self._service.get_session, session_id)
+            if session is None:
+                # A read may already have discarded an expired session and all its runs.
+                await self.destroy_session(session_id)
+            elif not await self._session_allowed(session):
+                run = await run_db(self._service.get_run, run_id)
+                if run and run.status not in _TERMINAL:
+                    await self.cancel(run)
+
     async def _session_allowed(self, session: AgentSession) -> bool:
-        if not await run_db(self._service.session_is_active, session):
+        if not self._service.session_is_active(session):
             return False
         if self._access and session.device_id:
             try:
-                await run_db(self._access.require_active, session.device_id)
+                await run_db(
+                    self._access.require_active, session.device_id, session.installation_id
+                )
             except AccessDenied:
                 return False
         return True
@@ -317,7 +353,7 @@ class AgentRunCoordinator:
             try:
                 task = asyncio.create_task(self._execute(item))
                 self._active[run_id] = task
-                self._active_sessions[run_id] = item.session.session_id
+                self._active_sessions[run_id] = item.run.session_id
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -325,15 +361,29 @@ class AgentRunCoordinator:
                         raise
                 except Exception:
                     await self._fail(run_id, "agent_unavailable", retryable=True)
+                finally:
+                    # A failed task can retain its traceback until the next request.
+                    del task
             finally:
                 self._active.pop(run_id, None)
                 self._active_sessions.pop(run_id, None)
-                await self._finish(run_id)
-                item.erase()
-                self._queue.task_done()
+                # Cancellation can interrupt _execute before normal cleanup runs.
+                # No later worker needs to share this lock once the session is idle.
+                session_id = item.run.session_id
+                if session_id not in self._active_sessions.values():
+                    self._session_locks.pop(session_id, None)
+                try:
+                    # A task cancelled before it started never entered _execute's finally.
+                    if run_id not in self._settled:
+                        await self._finish(run_id)
+                finally:
+                    self._settled.discard(run_id)
+                    item.erase()
+                    self._queue.task_done()
+                    del item
 
     async def _execute(self, item: PendingAgentRun) -> None:
-        session_id = item.session.session_id
+        session_id = item.run.session_id
         run_id = item.run.run_id
         lock = self._session_locks.setdefault(session_id, asyncio.Lock())
         usage = ModelUsage(lambda: self._access.start(run_id) if self._access else None)
@@ -370,6 +420,13 @@ class AgentRunCoordinator:
                     finally:
                         sandbox_prepare_ms = round((monotonic() - preparing) * 1000)
                 history = await run_db(self._service.get_history, session_id)
+                # A slow sandbox startup can outlive a cancellation or the session.
+                live = await run_db(self._service.get_run, run_id)
+                if live is None or live.status is not AgentRunStatus.RUNNING:
+                    return
+                if not await self._session_allowed(session):
+                    await run_db(self._service.cancel_run, live)
+                    return
                 decision = await self._agent.analyze(
                     session=session,
                     history=history,
@@ -377,8 +434,9 @@ class AgentRunCoordinator:
                     image_media_type=run.image_media_type,
                     sandbox=sandbox,
                 )
+                item.erase()
                 if history:
-                    previous = max(history, key=lambda step: step.step_number)
+                    previous = history[-1]
                     previous_run = await run_db(self._service.get_run, previous.run_id)
                     checked = prevent_unsupported_repeat(
                         decision,
@@ -400,6 +458,14 @@ class AgentRunCoordinator:
                             decision,
                             round((monotonic() - started) * 1000),
                         )
+                        if decision.safety_stop or decision.status is GuidanceStatus.COMPLETED:
+                            # Concurrent cancellation can win. Only discard siblings
+                            # after confirming the final result was committed.
+                            saved = await run_db(self._service.get_run, run_id)
+                            if saved and (
+                                saved.error_code == SAFETY_STOP_CODE or saved.result == decision
+                            ):
+                                await self.destroy_session(session_id, keep_run=run_id)
                     else:
                         await run_db(self._service.cancel_run, latest)
         except asyncio.CancelledError:
@@ -419,22 +485,28 @@ class AgentRunCoordinator:
             usage.closed = True
             current_usage.reset(token)
             item.erase()
-            if acquired and self._sandboxes is not None:
-                cleaning = monotonic()
-                cleanup = asyncio.create_task(self._sandboxes.destroy(session_id))
-                self._cleanup_tasks.add(cleanup)
-                cleanup.add_done_callback(self._cleanup_finished)
-                try:
-                    await asyncio.wait_for(asyncio.shield(cleanup), self._cleanup_timeout_seconds)
-                except (asyncio.CancelledError, Exception):
-                    self._cleanup_failed = True
-                finally:
-                    cleanup_ms = round((monotonic() - cleaning) * 1000)
+            try:
+                # Let the client see the committed result without waiting for Docker.
+                # Keep the worker and session lock until cleanup has actually finished.
+                await self._finish(run_id)
+                self._settled.add(run_id)
+                self._notify(run_id)
+            finally:
+                if acquired and self._sandboxes is not None:
+                    cleaning = monotonic()
+                    cleanup = asyncio.create_task(self._sandboxes.destroy(session_id))
+                    self._cleanup_tasks.add(cleanup)
+                    cleanup.add_done_callback(self._cleanup_finished)
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(cleanup), self._cleanup_timeout_seconds
+                        )
+                    except (asyncio.CancelledError, Exception):
+                        self._cleanup_failed = True
+                    finally:
+                        cleanup_ms = round((monotonic() - cleaning) * 1000)
+                if acquired:
                     lock.release()
-            elif acquired:
-                lock.release()
-            await self._finish(run_id)
-            self._notify(run_id)
             final_run = await run_db(self._service.get_run, run_id)
             self.model_calls += usage.calls
             self.input_tokens += usage.input_tokens
@@ -445,12 +517,15 @@ class AgentRunCoordinator:
                 self.consecutive_failures = 0
             elif final_run and final_run.status is AgentRunStatus.FAILED:
                 self.failed_count += 1
-                self.consecutive_failures += 1
+                # A deliberate safety stop is a healthy response for service monitoring.
+                if final_run.error_code == SAFETY_STOP_CODE:
+                    self.consecutive_failures = 0
+                else:
+                    self.consecutive_failures += 1
             logger.info(
                 "agent_run %s",
                 json.dumps(
                     {
-                        "run_id": str(run_id),
                         "status": final_run.status.value if final_run else "expired",
                         "error_code": final_run.error_code if final_run else None,
                         "model_calls": usage.calls,
@@ -468,13 +543,6 @@ class AgentRunCoordinator:
                     }
                 ),
             )
-            # Only waiting/active sessions need a lock; do not retain session IDs forever.
-            if not any(p.session.session_id == session_id for p in self._queue.items):
-                if (
-                    not lock.locked()
-                    and sum(value == session_id for value in self._active_sessions.values()) <= 1
-                ):
-                    self._session_locks.pop(session_id, None)
 
     def _cleanup_finished(self, task: asyncio.Task[None]) -> None:
         self._cleanup_tasks.discard(task)

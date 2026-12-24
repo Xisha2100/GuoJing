@@ -5,21 +5,28 @@ import com.xisha.guojing.data.AgentRepository
 import com.xisha.guojing.guidance.GuidanceOverlayPort
 import com.xisha.guojing.guidance.OverlayActions
 import com.xisha.guojing.guidance.OverlayPresentation
+import com.xisha.guojing.guidance.RecoveryAction
 import com.xisha.guojing.model.AgentProtocolException
 import com.xisha.guojing.model.AgentRunSnapshot
 import com.xisha.guojing.model.AgentRunStatus
+import com.xisha.guojing.model.AgentSessionHandle
+import com.xisha.guojing.model.CaptureGeometry
+import com.xisha.guojing.model.validInvitation
 import com.xisha.guojing.model.GuidanceDecision
 import com.xisha.guojing.model.GuidanceStatus
 import com.xisha.guojing.model.TargetApp
+import com.xisha.guojing.model.goalSafetyWarning
 import com.xisha.guojing.observation.ScreenCapturePort
+import com.xisha.guojing.observation.UnsafeScreenException
 import com.xisha.guojing.speech.SpeechPort
+import com.xisha.guojing.speech.SpeechState
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,10 +34,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import com.xisha.guojing.model.CaptureGeometry
+import kotlinx.coroutines.withTimeout
 
 enum class ClientPhase {
     Setup,
@@ -40,6 +46,7 @@ enum class ClientPhase {
     WaitingForAgent,
     ShowingGuidance,
     Retry,
+    Stopped,
     Completed,
 }
 
@@ -55,6 +62,9 @@ data class AgentClientUiState(
     val confidence: Double? = null,
     val message: String? = null,
     val deviceSetup: DeviceSetupState = DeviceSetupState.Loading,
+    val speechState: SpeechState = SpeechState.Idle,
+    val pairingInfo: PairingInfo? = null,
+    val invitationLocked: Boolean = false,
 )
 
 class AgentSessionController(
@@ -64,10 +74,12 @@ class AgentSessionController(
     private val speech: SpeechPort,
     private val store: ActiveSessionStore,
     private val deviceStore: DeviceAccessStore,
+    private val pairing: DevicePairing,
     private val scope: CoroutineScope,
+    private val entryPreference: EntryPreference,
     private val nowEpochSeconds: () -> Long = { Instant.now().epochSecond },
 ) : OverlayActions, AgentSessionPort {
-    private val mutableUiState = MutableStateFlow(AgentClientUiState())
+    private val mutableUiState = MutableStateFlow(AgentClientUiState(entryEnabled = false))
     override val uiState: StateFlow<AgentClientUiState> = mutableUiState.asStateFlow()
 
     private val recovery = RunRecovery(repository)
@@ -77,7 +89,7 @@ class AgentSessionController(
     private var active: StoredAgentSession? = null
     private var runJob: Job? = null
     private var lastSpokenText: String? = null
-    private var entryEnabled = true
+    private var entryEnabled = false
     // Serializes local credential work with the synchronous start transition.
     // Initially locked so a save cannot race session restoration.
     private val deviceOperation = Mutex(locked = true)
@@ -88,7 +100,14 @@ class AgentSessionController(
     init {
         speech.setRangeListener { start, end -> overlay.showSpeechRange(start, end) }
         scope.launch {
+            speech.state.collect { speechState ->
+                mutableUiState.update { it.copy(speechState = speechState) }
+                overlay.setSpeechAvailable(speechState != SpeechState.Unavailable)
+            }
+        }
+        scope.launch {
             capture.connected.collect { connected ->
+                if (!connected && mutableUiState.value.accessibilityConnected) onTargetLeft()
                 mutableUiState.update { it.copy(accessibilityConnected = connected) }
             }
         }
@@ -106,19 +125,61 @@ class AgentSessionController(
         }
     }
 
+    private fun idleForPairing() =
+        runJob?.isActive != true && active == null && uiState.value.phase == ClientPhase.Setup
+
+    override suspend fun exportPairingRequest(): String? {
+        if (!deviceOperation.tryLock()) return null
+        try {
+            if (!idleForPairing()) return null
+            val access = deviceStore.load() ?: newInstallation().also { deviceStore.save(it) }
+            val request = pairing.request(access)
+            mutableUiState.update {
+                it.copy(pairingInfo = it.pairingInfo ?: request.info, message = null)
+            }
+            return request.csr
+        } finally {
+            deviceOperation.unlock()
+        }
+    }
+
+    override suspend fun importPairingCertificate(pem: String): Boolean {
+        if (!deviceOperation.tryLock()) return false
+        try {
+            if (!idleForPairing()) return false
+            val existing = deviceStore.load() ?: return false
+            val updated = existing.copy(certificate = pem)
+            pairing.check(updated)
+            deviceStore.save(updated)
+            pairing.discardConnections()
+            if (authorizationBlock?.message == SessionStop.Pairing.message) authorizationBlock = null
+            readDeviceSetup()
+            mutableUiState.update { it.copy(message = null) }
+            return true
+        } finally {
+            deviceOperation.unlock()
+        }
+    }
+
     override suspend fun saveInvitation(value: String): InvitationSaveResult {
         if (!deviceOperation.tryLock()) {
             return InvitationSaveResult.Failed("正在处理本地资料，请稍后重试")
         }
         try {
-            if (runJob?.isActive == true || active != null || uiState.value.phase != ClientPhase.Setup) {
+            if (!idleForPairing()) {
                 return InvitationSaveResult.Failed("请先结束当前指引")
             }
             // Saving an invitation is local; activation requires goal confirmation.
             val existing = deviceStore.load()
-            val invited = if (existing?.invitation == value.trim()) existing
-                else invitedInstallation(value.trim())
-            deviceStore.save(invited)
+            if (existing == null || uiState.value.deviceSetup == DeviceSetupState.PairingRequired) {
+                return InvitationSaveResult.Failed("请先配对此手机")
+            }
+            if (existing.deviceId != null || existing.activationPending) {
+                return InvitationSaveResult.Failed("本机已开通或正在核实开通结果，请联系家人。")
+            }
+            require(validInvitation(value.trim()))
+            pairing.check(existing)
+            deviceStore.save(existing.copy(invitation = value.trim()))
             currentCoroutineContext().ensureActive()
             authorizationBlock = null
             mutableUiState.update {
@@ -134,6 +195,12 @@ class AgentSessionController(
         } finally {
             deviceOperation.unlock()
         }
+    }
+
+    override fun readHome(text: String?) {
+        // The setup screen cannot interrupt instructions owned by the active overlay.
+        if (uiState.value.phase != ClientPhase.Setup) return
+        if (text == null) speech.stop() else speech.speak(text)
     }
 
     override fun refreshDeviceStatus() {
@@ -156,13 +223,27 @@ class AgentSessionController(
         mutableUiState.update { it.copy(deviceSetup = DeviceSetupState.Loading) }
         try {
             val device = deviceStore.load()
+            val info = try {
+                device?.let { pairing.check(it) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                null
+            }
             val setup = when {
-                device == null -> DeviceSetupState.MissingInvitation
+                device == null || info == null -> DeviceSetupState.PairingRequired
                 knownBlock != null -> knownBlock
                 device.deviceId != null -> DeviceSetupState.Activated
+                device.invitation == null -> DeviceSetupState.MissingInvitation
                 else -> DeviceSetupState.InvitationSaved
             }
-            mutableUiState.update { it.copy(deviceSetup = setup) }
+            mutableUiState.update {
+                it.copy(
+                    deviceSetup = setup,
+                    pairingInfo = info ?: it.pairingInfo?.copy(certificateExpiresAt = null),
+                    invitationLocked = device?.deviceId != null || device?.activationPending == true,
+                )
+            }
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -176,24 +257,37 @@ class AgentSessionController(
         val access = deviceStore.load() ?: throw AgentHttpException(401, "device_not_activated")
         ensureCurrent(generation)
         if (access.deviceId != null) return
-        val activation = repository.activate(access)
+        if (access.invitation == null) throw AgentHttpException(401, "device_not_activated")
+        // An interrupted activation may already have consumed the invitation. Reuse the same
+        // installation and invitation until there is a definitive answer.
+        if (!access.activationPending) deviceStore.save(access.copy(activationPending = true))
+        mutableUiState.update { it.copy(invitationLocked = true) }
         ensureCurrent(generation)
-        deviceStore.save(access.copy(deviceId = activation.deviceId, expiresAt = activation.expiresAt, invitation = null))
+        val activation = try {
+            repository.activate(access)
+        } catch (error: AgentHttpException) {
+            if (SessionStop.from(error) == SessionStop.Invitation) {
+                deviceStore.save(access.copy(activationPending = false))
+                mutableUiState.update { it.copy(invitationLocked = false) }
+            }
+            throw error
+        }
+        ensureCurrent(generation)
+        deviceStore.save(access.copy(
+            deviceId = activation.deviceId, expiresAt = activation.expiresAt,
+            invitation = null, activationPending = false,
+        ))
         ensureCurrent(generation)
         authorizationBlock = null
         mutableUiState.update { it.copy(deviceSetup = DeviceSetupState.Activated) }
     }
 
     override fun setEntryEnabled(enabled: Boolean) {
+        if (entryEnabled == enabled && mutableUiState.value.deviceSetup != DeviceSetupState.Loading) return
+        entryPreference.setEnabled(enabled)
         entryEnabled = enabled
         mutableUiState.update { it.copy(entryEnabled = enabled) }
-        if (!enabled) {
-            endSession()
-            speech.stop()
-            overlay.hide()
-        } else {
-            overlay.present(OverlayPresentation.Entry)
-        }
+        if (!enabled) endSession() else overlay.present(OverlayPresentation.Entry)
     }
 
     override fun onStartInApp(app: TargetApp, goal: String) {
@@ -202,15 +296,39 @@ class AgentSessionController(
             return
         }
         try {
-            if (!entryEnabled || !capture.connected.value || goal.isBlank() || goal.length > 500) return
+            if (!entryEnabled || !capture.connected.value || goal.isBlank() || goal.length > MAX_GOAL_LENGTH) return
             if (mutableUiState.value.phase == ClientPhase.CreatingSession) return
+            when (uiState.value.deviceSetup) {
+                DeviceSetupState.Activated, DeviceSetupState.InvitationSaved -> Unit
+                else -> {
+                    overlay.showMessage(authorizationBlock?.message ?: "请先回到老牌子首页，完成配对和开通。")
+                    return
+                }
+            }
+            goalSafetyWarning(goal)?.let { warning ->
+                overlay.showMessage(warning)
+                return
+            }
+            authorizationBlock?.let { block ->
+                overlay.showMessage(block.message)
+                return
+            }
             sessionGeneration += 1
             val generation = sessionGeneration
+            val confirmedObservation = observationGeneration
             confirmedTarget = app
             val previousJob = runJob
             val previous = active
+            lastSpokenText = null
             speech.stop()
-            mutableUiState.update { it.copy(phase = ClientPhase.CreatingSession) }
+            mutableUiState.update {
+                it.copy(
+                    phase = ClientPhase.CreatingSession, selectedPackage = app.packageName,
+                    targetLabel = app.label, goal = goal.trim(), message = null,
+                    stepNumber = 0, instruction = null, confidence = null,
+                )
+            }
+            overlay.present(OverlayPresentation.Loading(app.packageName, preparing = true))
             runJob = scope.launch {
                 previousJob?.cancelAndJoin()
                 ensureCurrent(generation)
@@ -229,38 +347,53 @@ class AgentSessionController(
                     }
                 }
                 currentCoroutineContext().ensureActive()
-                mutableUiState.update {
-                    it.copy(
-                        selectedPackage = app.packageName,
-                        targetLabel = app.label, goal = goal.trim(),
-                    )
-                }
                 createSession(app, generation)
-                if (mutableUiState.value.phase == ClientPhase.ReadyToCapture) captureAndRun(generation)
+                if (mutableUiState.value.phase != ClientPhase.ReadyToCapture) return@launch
+                if (confirmedObservation != observationGeneration) {
+                    showRetry("等待时页面变了，还没有截图。请确认当前页面再继续。")
+                    return@launch
+                }
+                captureAndRun(generation, justCreated = true)
             }
         } finally {
             deviceOperation.unlock()
         }
     }
 
-    override fun onTargetLeft() {
+    override fun onTargetLeft() = invalidateObservation(pageChanged = false)
+
+    override fun onPageChanged() = invalidateObservation(pageChanged = true)
+
+    private fun invalidateObservation(pageChanged: Boolean) {
         observationGeneration += 1
-        lastSpokenText = null
-        speech.stop()
+        if (uiState.value.phase == ClientPhase.Setup) return
+        if (!pageChanged || uiState.value.phase == ClientPhase.ShowingGuidance) speech.stop()
+        if (uiState.value.phase !in setOf(ClientPhase.Retry, ClientPhase.Completed, ClientPhase.Stopped)) {
+            lastSpokenText = null
+        }
         val session = active ?: return
         if (mutableUiState.value.phase == ClientPhase.ShowingGuidance) {
             mutableUiState.update {
                 it.copy(phase = ClientPhase.ReadyToCapture, instruction = null, confidence = null)
             }
-            overlay.present(OverlayPresentation.Ready(session.targetPackage, session.targetLabel))
+            overlay.present(OverlayPresentation.Ready(session.targetPackage, afterStep = true))
         }
     }
 
     override fun onPrimaryAction() {
-        if (mutableUiState.value.phase == ClientPhase.Completed) {
-            endSession()
-        } else {
-            requestGuidance()
+        val state = uiState.value
+        when {
+            state.phase == ClientPhase.Completed -> endSession()
+            state.phase == ClientPhase.Retry && active == null -> {
+                val target = confirmedTarget ?: return
+                if (runJob?.isActive == true) return
+                if (capture.canRestart(target)) {
+                    onStartInApp(target, state.goal)
+                } else {
+                    presentStartFailure(target, "页面变了。请点结束指引，再从“帮我”开始。", retry = false)
+                }
+            }
+            else -> requestGuidance()
         }
     }
 
@@ -273,7 +406,7 @@ class AgentSessionController(
     }
 
     fun requestGuidance() {
-        if (runJob?.isActive == true) return
+        if (runJob?.isActive == true || active == null) return
         if (mutableUiState.value.phase !in setOf(
                 ClientPhase.ReadyToCapture,
                 ClientPhase.ShowingGuidance,
@@ -303,6 +436,9 @@ class AgentSessionController(
                 entryEnabled = entryEnabled,
                 accessibilityConnected = it.accessibilityConnected,
                 deviceSetup = it.deviceSetup,
+                pairingInfo = it.pairingInfo,
+                invitationLocked = it.invitationLocked,
+                speechState = speech.state.value,
             )
         }
         runJob = scope.launch {
@@ -322,7 +458,23 @@ class AgentSessionController(
     }
 
     private suspend fun initialize(generation: Long) {
+        val enabled = try {
+            entryPreference.isEnabled()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (generation == sessionGeneration) {
+            entryEnabled = enabled
+            mutableUiState.update { it.copy(entryEnabled = enabled) }
+            if (enabled) overlay.present(OverlayPresentation.Entry) else overlay.hide()
+        }
         readDeviceSetup()
+        if (!entryEnabled || uiState.value.deviceSetup == DeviceSetupState.PairingRequired) {
+            clearStoredSession()
+            return
+        }
         if (generation != sessionGeneration) return
         val restored = store.load() ?: return
         if (generation != sessionGeneration) return
@@ -330,8 +482,20 @@ class AgentSessionController(
             clearStoredSession()
             return
         }
+        // Pre-upgrade sessions did not check sensitive goals locally. Never replay,
+        // look up or display such text, even when an old upload was outstanding.
+        if (goalSafetyWarning(restored.goal) != null ||
+            restored.lastDecision?.instruction?.let(::goalSafetyWarning) != null
+        ) {
+            clearStoredSession()
+            if (generation == sessionGeneration) {
+                mutableUiState.update { it.copy(message = "上次的需求可能涉及隐私或风险，已停止指引。") }
+            }
+            return
+        }
         active = restored
         showRestored(restored)
+        if (restored.stopped != null) return
         if (restored.currentRunId != null) {
             runJob = scope.launch { resumeRun(restored, restored.currentRunId, generation) }
         } else if (restored.pendingTurnId != null) {
@@ -341,11 +505,11 @@ class AgentSessionController(
                     ensureCurrent(generation, restored.sessionId)
                     val updated = restored.copy(currentRunId = found.runId)
                     persistSession(updated, generation)
-                    resumeRun(updated, found.runId, generation)
+                    resumeRun(updated, found.runId, generation, found)
                 } catch (error: CancellationException) { throw error }
                 catch (error: Exception) {
                     ensureCurrent(generation, restored.sessionId)
-                    showRetry(userMessage(error, "原任务暂时无法确认，请检查网络后重试"))
+                    handleFailure(error, generation, "暂时查不到上次的结果，请检查网络。")
                 }
             }
         }
@@ -393,43 +557,57 @@ class AgentSessionController(
                     message = null,
                 )
             }
-            overlay.present(OverlayPresentation.Ready(app.packageName, app.label))
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             ensureCurrent(generation)
             active = null
-            overlay.present(OverlayPresentation.Entry)
-            overlay.showMessage(userMessage(error, "创建会话失败，请检查网络后重试"))
-            mutableUiState.update {
-                it.copy(
-                    phase = ClientPhase.Setup,
-                    message = userMessage(error, "创建会话失败，请检查网络后重试"),
-                )
+            val explanation = userMessage(error, "暂时连不上，请检查网络。")
+            val transient = when (error) {
+                is AgentHttpException -> error.statusCode in setOf(408, 429, 500, 502, 503, 504)
+                is java.io.IOException -> true
+                else -> false
             }
+            presentStartFailure(app, explanation, retry = transient && SessionStop.from(error) == null)
         }
     }
 
-    private suspend fun captureAndRun(generation: Long) {
+    private fun presentStartFailure(app: TargetApp, explanation: String, retry: Boolean) {
+        val message = if (retry) "$explanation\n还没截图。点“再试一次”会上传当前截图。" else explanation
+        val action = if (retry) RecoveryAction.StartAgain else RecoveryAction.Stop
+        if (!retry) confirmedTarget = null
+        mutableUiState.update {
+            it.copy(phase = if (retry) ClientPhase.Retry else ClientPhase.Stopped, message = message)
+        }
+        lastSpokenText = message
+        overlay.present(OverlayPresentation.Retry(app.packageName, message, action))
+        if (capture.isTargetCurrent(app)) speech.speak(message)
+    }
+
+    private suspend fun captureAndRun(generation: Long, justCreated: Boolean = false) {
         var session = active ?: return
         ensureCurrent(generation, session.sessionId)
         if (session.currentRunId != null || session.pendingTurnId != null) {
+            speech.stop()
+            mutableUiState.update { it.copy(phase = ClientPhase.WaitingForAgent, message = null) }
+            overlay.present(OverlayPresentation.Loading(session.targetPackage, lookingUp = true))
             try {
                 val found = recovery.findPending(session)
                 ensureCurrent(generation, session.sessionId)
                 if (found != null) {
                     session = session.copy(currentRunId = found.runId)
                     persistSession(session, generation)
-                    resumeRun(session, found.runId, generation)
+                    resumeRun(session, found.runId, generation, found)
                     return
                 }
-                session = SessionReducer.finish(session, null, incrementStep = false)
-                persistSession(session, generation)
+                clearCompletedRun(session, generation = generation)
+                showRetry("没查到上次的结果。需要再试时，点“重新截图”上传当前页面。")
+                return
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
                 ensureCurrent(generation, session.sessionId)
-                showRetry(userMessage(error, "原任务暂时无法确认，请检查网络后重试"))
+                handleFailure(error, generation, "暂时查不到上次的结果，请检查网络。")
                 return
             }
         }
@@ -439,35 +617,37 @@ class AgentSessionController(
         try {
             val target = confirmedTarget ?: TargetApp(session.targetPackage, session.targetLabel)
             val observation = observationGeneration
+            if (!justCreated) {
+                if (nowEpochSeconds() - session.createdAtEpochSeconds >= SESSION_TTL_SECONDS) {
+                    expireSession(generation, "上次指引已结束，请点“帮我”重新开始。")
+                    return
+                }
+                repository.checkSession(AgentSessionHandle(session.sessionId, session.accessToken))
+                ensureCurrent(generation, session.sessionId)
+                check(observation == observationGeneration && capture.canRestart(target))
+            }
             val submitted = confirmedCapture.submit(
                 session, target,
-                ensureCurrent = {
-                    ensureCurrent(generation, session.sessionId)
-                    check(observation == observationGeneration) { "Observation changed" }
-                },
+                ensureCurrent = { ensureCurrent(generation, session.sessionId) },
+                checkObservation = { check(observation == observationGeneration) { "Observation changed" } },
                 persist = { persistSession(it, generation) },
             )
             session = submitted.session
             ensureCurrent(generation, session.sessionId, session.currentRunId)
             mutableUiState.update { it.copy(phase = ClientPhase.WaitingForAgent) }
-            val terminal = recovery.awaitTerminal(
+            val terminal = submitted.recoveredResult ?: recovery.awaitTerminal(
                 session, submitted.accepted.runId, submitted.accepted.eventsEndpoint,
             )
             ensureCurrent(generation, session.sessionId, session.currentRunId)
-            if (observation != observationGeneration) {
-                clearCompletedRun(session, generation = generation)
-                showRetry("界面已发生变化，请重新识别")
-                return
-            }
             applyTerminal(session, submitted.geometry, terminal, generation, observation)
         } catch (_: TimeoutCancellationException) {
             ensureCurrent(generation, session.sessionId)
-            showRetry("等待识别结果超时，请稍后重新识别")
+            showRetry("结果还没回来。稍后可以查一次，不会再截图。")
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             ensureCurrent(generation, session.sessionId)
-            showRetry(userMessage(error, "识别服务暂时不可用，请稍后重试"))
+            handleFailure(error, generation, "暂时没能识别，请稍后再试。")
         }
     }
 
@@ -481,12 +661,12 @@ class AgentSessionController(
         ensureCurrent(generation, session.sessionId, snapshot.runId)
         require(snapshot.runId == requireNotNull(session.currentRunId))
         require(snapshot.sessionId == session.sessionId)
-        if (snapshot.status != AgentRunStatus.Completed) {
+        val decision = checkedDecision(session, snapshot, generation) ?: return
+        if (observation != observationGeneration) {
             clearCompletedRun(session, generation = generation)
-            showRetry(runFailureMessage(snapshot))
+            showRetry("页面变了。请确认当前页面后再试。")
             return
         }
-        val decision = snapshot.result ?: throw AgentProtocolException("Missing result")
         when (decision.status) {
             GuidanceStatus.Continue -> {
                 if (observation != observationGeneration || !targetIsCurrent(session, screenshot) || !capture.isDisplayCurrent(
@@ -586,50 +766,59 @@ class AgentSessionController(
         session: StoredAgentSession,
         runId: UUID,
         generation: Long,
+        known: AgentRunSnapshot? = null,
     ) {
         ensureCurrent(generation, session.sessionId, runId)
         mutableUiState.update { it.copy(phase = ClientPhase.WaitingForAgent) }
-        overlay.present(OverlayPresentation.Loading(session.targetPackage))
+        overlay.present(OverlayPresentation.Loading(session.targetPackage, lookingUp = true))
         try {
-            val terminal = recovery.resume(session, runId)
+            val terminal = recovery.resume(session, runId, known)
             ensureCurrent(generation, session.sessionId, runId)
-            if (terminal.status == AgentRunStatus.Completed && terminal.result != null) {
-                val updated = SessionReducer.finish(session, terminal.result, incrementStep = true)
-                persistSession(updated, generation)
-                showRestored(updated)
-            } else {
-                clearCompletedRun(session, generation = generation)
-                showRetry(runFailureMessage(terminal))
-            }
+            val decision = checkedDecision(session, terminal, generation) ?: return
+            val updated = SessionReducer.finish(
+                session, decision,
+                incrementStep = decision.status != GuidanceStatus.CannotDetermine,
+            )
+            persistSession(updated, generation)
+            showRestored(updated)
         } catch (_: TimeoutCancellationException) {
             ensureCurrent(generation, session.sessionId)
-            showRetry("恢复识别结果超时，请稍后重新识别")
+            showRetry("结果还没回来。稍后可以查一次，不会再截图。")
         } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             ensureCurrent(generation, session.sessionId)
-            if (error is AgentHttpException && error.statusCode == 404) {
-                try {
-                    clearStoredSession()
-                } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) {
-                    showRetry("本地会话清除失败，请重试")
-                    return
-                }
-                ensureCurrent(generation, session.sessionId)
-                active = null
-                if (entryEnabled) overlay.present(OverlayPresentation.Entry) else overlay.hide()
-                mutableUiState.update {
-                    AgentClientUiState(
-                        entryEnabled = entryEnabled,
-                        accessibilityConnected = it.accessibilityConnected,
-                        deviceSetup = it.deviceSetup,
-                        message = "原会话已失效，请重新开始",
-                    )
-                }
-            } else {
-                showRetry(userMessage(error, "恢复会话失败，请检查网络后重试"))
-            }
+            handleFailure(error, generation, "暂时查不到上次的结果，请检查网络。")
+        }
+    }
+
+    private suspend fun expireSession(generation: Long, message: String) {
+        ensureCurrent(generation)
+        // Invalidate actions and coordinates before suspending for local deletion.
+        active = null
+        confirmedTarget = null
+        lastSpokenText = null
+        speech.stop()
+        if (entryEnabled) overlay.present(OverlayPresentation.Entry) else overlay.hide()
+        mutableUiState.update {
+            AgentClientUiState(
+                entryEnabled = entryEnabled,
+                accessibilityConnected = it.accessibilityConnected,
+                deviceSetup = it.deviceSetup,
+                pairingInfo = it.pairingInfo,
+                invitationLocked = it.invitationLocked,
+                speechState = speech.state.value,
+                message = message,
+            )
+        }
+        overlay.showMessage(message)
+        try {
+            clearStoredSession()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            ensureCurrent(generation)
+            mutableUiState.update { it.copy(message = "本地会话清除失败，请重试") }
         }
     }
 
@@ -662,53 +851,116 @@ class AgentSessionController(
     )
 
     private fun showRestored(session: StoredAgentSession) {
-        val decision = session.lastDecision
-        if (decision?.status == GuidanceStatus.Continue) {
-            overlay.present(OverlayPresentation.Ready(session.targetPackage, session.targetLabel))
-            lastSpokenText = null
-            mutableUiState.update {
-                it.copy(
-                    phase = ClientPhase.ReadyToCapture,
-                    targetLabel = session.targetLabel,
-                    stepNumber = session.stepNumber,
-                    instruction = null,
-                    confidence = null,
-                    message = "会话已恢复，请重新识别当前界面",
-                )
+        session.stopped?.let {
+            presentStop(session, it, speak = false)
+            return
+        }
+        // Recovered coordinates no longer describe the live screen. Only completion
+        // can be replayed, and every other state waits for a new user action.
+        val completed = session.lastDecision?.takeIf { it.status == GuidanceStatus.Completed }
+        val message = completed?.let { it.instruction ?: "目标已经完成" }
+        lastSpokenText = message
+        overlay.present(
+            if (message != null) OverlayPresentation.Completed(session.targetPackage, message)
+            else OverlayPresentation.Ready(session.targetPackage, afterStep = session.stepNumber > 0),
+        )
+        mutableUiState.update {
+            it.copy(
+                phase = if (completed != null) ClientPhase.Completed else ClientPhase.ReadyToCapture,
+                selectedPackage = session.targetPackage,
+                targetLabel = session.targetLabel,
+                goal = session.goal,
+                stepNumber = session.stepNumber,
+                instruction = message,
+                confidence = completed?.confidence,
+                message = if (session.lastDecision != null && completed == null) {
+                    "会话已恢复，请重新识别当前界面"
+                } else null,
+            )
+        }
+    }
+
+    private suspend fun handleFailure(error: Exception, generation: Long, fallback: String) {
+        val reason = SessionStop.from(error)
+        when {
+            error is MissingTurn -> {
+                clearCompletedRun(requireNotNull(active), generation = generation)
+                showRetry("没查到上次的结果。需要再试时，点“重新截图”上传当前页面。")
             }
-        } else if (decision?.status == GuidanceStatus.Completed) {
-            val message = decision.instruction ?: "目标已经完成"
-            overlay.present(OverlayPresentation.Completed(session.targetPackage, message))
-            lastSpokenText = message
-            mutableUiState.update {
-                it.copy(
-                    phase = ClientPhase.Completed,
-                    targetLabel = session.targetLabel,
-                    stepNumber = session.stepNumber,
-                    instruction = message,
-                    confidence = decision.confidence,
-                )
+            error is AgentHttpException && error.statusCode == 404 ->
+                expireSession(generation, "上次指引已结束，请点“帮我”重新开始。")
+            reason == SessionStop.Pairing || reason == SessionStop.SecureConnection -> {
+                if (reason.blocksDevice) recordAuthorizationBlock(reason.message)
+                expireSession(generation, reason.message)
             }
+            reason != null -> stopSession(requireNotNull(active), reason, generation)
+            else -> showRetry(userMessage(error, fallback))
+        }
+    }
+
+    /** Use the same safety checks on the live, lookup, and process-restoration paths. */
+    private suspend fun checkedDecision(
+        session: StoredAgentSession,
+        snapshot: AgentRunSnapshot,
+        generation: Long,
+    ): GuidanceDecision? {
+        val reason = SessionStop.from(snapshot)
+        if (reason != null) {
+            stopSession(session, reason, generation)
+        } else if (snapshot.status != AgentRunStatus.Completed) {
+            clearCompletedRun(session, generation = generation)
+            showRetry(runFailureMessage(snapshot))
         } else {
-            overlay.present(OverlayPresentation.Ready(session.targetPackage, session.targetLabel))
-            mutableUiState.update {
-                it.copy(
-                    phase = ClientPhase.ReadyToCapture,
-                    targetLabel = session.targetLabel,
-                    stepNumber = session.stepNumber,
-                    instruction = decision?.instruction,
-                )
+            return snapshot.result ?: throw AgentProtocolException("Missing result")
+        }
+        return null
+    }
+
+    private suspend fun stopSession(session: StoredAgentSession, reason: SessionStop, generation: Long) {
+        val stopped = SessionReducer.finish(session, null, incrementStep = false).copy(stopped = reason)
+        // Block the action before suspending. A failed disk write must not enable retry.
+        active = stopped
+        presentStop(stopped, reason, speak = true)
+        try {
+            persistSession(stopped, generation)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            try {
+                clearStoredSession()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // An older pending run can only be queried, never automatically resubmitted.
             }
         }
+    }
+
+    private fun presentStop(session: StoredAgentSession, reason: SessionStop, speak: Boolean) {
+        if (reason.blocksDevice) recordAuthorizationBlock(reason.message)
+        lastSpokenText = reason.message
+        mutableUiState.update {
+            it.copy(
+                phase = ClientPhase.Stopped, message = reason.message,
+                goal = session.goal, selectedPackage = session.targetPackage,
+                targetLabel = session.targetLabel, stepNumber = session.stepNumber,
+                instruction = null, confidence = null,
+            )
+        }
+        overlay.present(OverlayPresentation.Retry(session.targetPackage, reason.message, RecoveryAction.Stop))
+        if (speak) speech.speak(reason.message)
     }
 
     private fun showRetry(message: String) {
         val session = active ?: return
         lastSpokenText = message
-        overlay.present(OverlayPresentation.Retry(session.targetPackage, message))
+        val action = if (session.pendingTurnId != null || session.currentRunId != null) {
+            RecoveryAction.LookUp
+        } else RecoveryAction.Recapture
+        overlay.present(OverlayPresentation.Retry(session.targetPackage, message, action))
         speech.speak(message)
         mutableUiState.update {
-            it.copy(phase = ClientPhase.Retry, message = message)
+            it.copy(phase = ClientPhase.Retry, message = message, instruction = null, confidence = null)
         }
     }
 
@@ -719,69 +971,44 @@ class AgentSessionController(
     }
 
     private fun userMessage(error: Exception, fallback: String): String {
+        if (error.isTlsFailure()) return SessionStop.SecureConnection.message
         if (error is AgentHttpException) {
-            val message = when (error.code) {
-                "device_not_activated", "invalid_device_credentials" -> "未开通，请在设置页保存邀请码"
-                "device_revoked" -> "设备已停用，请联系邀请人"
-                "device_expired" -> "设备授权已到期，请联系邀请人"
-                "device_daily_quota_exhausted" -> "设备今日额度已用完，北京时间零点重置"
-                "global_daily_quota_exhausted" -> "全站今日额度已用完，北京时间零点重置"
+            SessionStop.from(error)?.let { reason ->
+                if (reason.blocksDevice) recordAuthorizationBlock(reason.message)
+                return reason.message
+            }
+            return when (error.code) {
                 "service_busy", "queue_full", "service_paused", "service_unavailable" -> "服务繁忙，请稍后重试"
-                "invalid_invitation", "invitation_expired", "invitation_already_used" -> "邀请码无效、已使用或已过期，请联系邀请人"
                 "device_capacity_reached" -> "试点设备名额已满，请联系邀请人"
                 "session_capacity_reached" -> "本机保留的会话已达上限，请稍后重试"
                 "device_run_in_progress" -> "原任务仍在处理，请稍后重试"
-                else -> null
-            }
-            if (message != null) {
-                if (error.code in AUTHORIZATION_ERRORS) {
-                    recordAuthorizationBlock(message)
+                else -> when (error.statusCode) {
+                    404 -> "暂时没找到上次的结果。"
+                    409 -> "当前任务状态已变化，请稍后重试"
+                    422 -> "暂时无法识别这张图，请检查页面。"
+                    429, 503 -> "服务繁忙，请稍后重试"
+                    else -> fallback
                 }
-                return message
-            }
-            return when (error.statusCode) {
-                401, 403 -> "设备未获授权，请联系邀请人".also { message ->
-                    recordAuthorizationBlock(message)
-                }
-                404 -> "原会话或任务不存在，请重新开始"
-                409 -> "当前任务状态已变化，请稍后重试"
-                422 -> "请求校验失败，请更新应用或重新截图"
-                429, 503 -> "服务繁忙，请稍后重试"
-                else -> fallback
             }
         }
         return when (error) {
             is AgentProtocolException -> "服务器响应格式不兼容，请更新应用"
-            is IllegalStateException -> "目标应用已变化或本地保存失败，请返回目标应用后重试"
+            is UnsafeScreenException -> UnsafeScreenException.MESSAGE
+            is IllegalStateException -> "页面变了或保存失败。请回到原来的页面再试。"
             else -> fallback
         }
     }
 
-    private fun runFailureMessage(snapshot: AgentRunSnapshot): String {
-        val message = when {
-            snapshot.status == AgentRunStatus.Cancelled -> "本次识别已取消，可以重新识别"
-            snapshot.errorCode == "device_revoked" -> "设备已停用，请联系邀请人"
-            snapshot.errorCode == "device_expired" -> "设备授权已到期，请联系邀请人"
-            snapshot.errorCode == "device_daily_quota_exhausted" -> "设备今日额度已用完，北京时间零点重置"
-            snapshot.errorCode == "global_daily_quota_exhausted" -> "全站今日额度已用完，北京时间零点重置"
-            snapshot.errorCode in setOf("queue_full", "queue_timeout", "service_busy", "service_paused") ->
-                "当前使用人数较多，请稍后重试"
-            snapshot.errorCode == "agent_timeout" -> "识别超时，请保持页面稳定后重试"
-            snapshot.retryable -> "识别服务暂时不可用，请稍后重试"
-            else -> "本次识别失败，请重新开始会话"
-        }
-        if (snapshot.errorCode in AUTHORIZATION_ERRORS) {
-            recordAuthorizationBlock(message)
-        }
-        return message
+    private fun runFailureMessage(snapshot: AgentRunSnapshot): String = when {
+        snapshot.status == AgentRunStatus.Cancelled -> "这次识别已取消。需要帮助时可以再试。"
+        snapshot.errorCode in setOf("queue_full", "queue_timeout", "service_busy", "service_paused") ->
+            "当前使用人数较多，请稍后重试"
+        snapshot.errorCode == "agent_timeout" -> "这次等得有点久。请让页面保持不动，再试一次。"
+        else -> "识别服务暂时不可用，请稍后重试"
     }
 
     private companion object {
-        val AUTHORIZATION_ERRORS = setOf(
-            "device_not_activated", "invalid_device_credentials", "device_revoked", "device_expired",
-            "invalid_invitation", "invitation_expired", "invitation_already_used",
-        )
         const val MAX_GOAL_LENGTH = 500
-        const val SESSION_TTL_SECONDS = 24 * 60 * 60L
+        const val SESSION_TTL_SECONDS = 60 * 60L
     }
 }

@@ -1,6 +1,8 @@
 """Pure acceptance rules for an immutable candidate and its bound review."""
 
 import json
+import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -14,6 +16,46 @@ class GuidanceRisk(StrEnum):
     FINANCIAL = "financial"
     IRREVERSIBLE = "irreversible"
     UNKNOWN = "unknown"
+
+
+_STOP_RISKS = (GuidanceRisk.FINANCIAL, GuidanceRisk.IRREVERSIBLE)
+_STOP_WORDS = (
+    "验证码",
+    "校验码",
+    "密码",
+    "银行卡号",
+    "身份证号",
+    "动态口令",
+    "驗證碼",
+    "密碼",
+    "转账",
+    "转帐",
+    "转钱",
+    "发红包",
+    "转款",
+    "收款码",
+    "汇款",
+    "打款",
+    "付款",
+    "支付",
+    "提现",
+    "贷款",
+    "借款",
+    "删除",
+    "注销",
+    "恢复出厂",
+    "清空",
+    "屏幕共享",
+    "共享屏幕",
+    "远程控制",
+    "授权",
+    "轉帳",
+    "匯款",
+    "刪除",
+    "password",
+    "passcode",
+    "verificationcode",
+)
 
 
 class ReviewIssue(StrEnum):
@@ -60,6 +102,11 @@ def cannot_determine() -> GuidanceDecision:
     )
 
 
+def safety_stop() -> GuidanceDecision:
+    """Discard sensitive model text and never suggest another capture for a known risk."""
+    return GuidanceDecision(GuidanceStatus.CANNOT_DETERMINE, None, None, 0.0, safety_stop=True)
+
+
 def prevent_unsupported_repeat(
     decision: GuidanceDecision,
     previous: GuidanceDecision,
@@ -78,29 +125,69 @@ def prevent_unsupported_repeat(
     return decision
 
 
-def candidate_is_safe(candidate: GuidanceCandidate, *, threshold: float) -> bool:
-    """Conservative checks supplement, rather than replace, visual risk review."""
+def _compact(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return "".join(char for char in normalized if char.isalnum())
+
+
+def goal_requires_stop(goal: str) -> bool:
+    """Check before persisting a new goal, including goals from older clients."""
+    # Match a pasted invitation before compaction joins words or drops '-' and '_'.
+    normalized = unicodedata.normalize("NFKC", goal)
+    if re.search(r"[A-Za-z0-9_-]{32,}", normalized):
+        return True
+    text = _compact(normalized)
+    return _sensitive_action(text) or re.search(r"^\d{4,}$|\d{6,}", text) is not None
+
+
+def _sensitive_action(compact: str) -> bool:
+    # The application name alone says nothing about the proposed action.
+    actions = compact.replace("支付宝", " ")
+    return any(word in actions for word in _STOP_WORDS)
+
+
+def candidate_requires_stop(candidate: GuidanceCandidate) -> bool:
+    return (
+        candidate.decision.safety_stop
+        or candidate.risk in _STOP_RISKS
+        or _sensitive_action(_compact(candidate.decision.instruction or ""))
+        or _sensitive_action(_compact(candidate.target_description))
+    )
+
+
+def review_requires_stop(review: GuidanceReview) -> bool:
+    return review.risk in _STOP_RISKS or review.issue is ReviewIssue.RISK
+
+
+def candidate_rejection(
+    candidate: GuidanceCandidate, *, threshold: float
+) -> GuidanceDecision | None:
+    """Known risk takes priority even when confidence or visual evidence is also missing."""
     decision = candidate.decision
+    if candidate_requires_stop(candidate):
+        return safety_stop()
     if decision.status is GuidanceStatus.CANNOT_DETERMINE:
-        return False
+        return cannot_determine()
     if candidate.risk is not GuidanceRisk.ORDINARY or decision.confidence < threshold:
-        return False
+        return cannot_determine()
     if not candidate.evidence.strip():
-        return False
+        return cannot_determine()
     if decision.status is GuidanceStatus.CONTINUE and not candidate.target_description.strip():
-        return False
-    text = (decision.instruction or "") + candidate.target_description
-    blocked = ("支付", "付款", "转账", "汇款", "删除", "注销", "恢复出厂", "授权", "验证码")
-    return not any(word in text for word in blocked)
+        return cannot_determine()
+    return None
+
+
+def candidate_is_safe(candidate: GuidanceCandidate, *, threshold: float) -> bool:
+    return candidate_rejection(candidate, threshold=threshold) is None
 
 
 def can_revise(candidate: GuidanceCandidate, review: GuidanceReview, *, threshold: float) -> bool:
     return (
-        candidate_is_safe(candidate, threshold=threshold)
-        and review.candidate_digest == candidate.digest
-        and not review.approved
+        not review.approved
         and review.issue is ReviewIssue.WORDING
         and review.risk is GuidanceRisk.ORDINARY
+        and candidate_is_safe(candidate, threshold=threshold)
+        and review.candidate_digest == candidate.digest
         and (
             review.target_supported
             if candidate.decision.status is GuidanceStatus.CONTINUE
@@ -116,9 +203,13 @@ def accept_reviewed_candidate(
     *,
     threshold: float,
 ) -> GuidanceDecision:
+    if review_requires_stop(review):
+        return safety_stop()
+    rejection = candidate_rejection(candidate, threshold=threshold)
+    if rejection is not None:
+        return rejection
     if (
-        not candidate_is_safe(candidate, threshold=threshold)
-        or review.candidate_digest != candidate.digest
+        review.candidate_digest != candidate.digest
         or not review.approved
         or review.issue is not ReviewIssue.NONE
         or review.risk is not GuidanceRisk.ORDINARY

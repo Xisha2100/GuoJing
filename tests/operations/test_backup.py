@@ -13,7 +13,7 @@ from guojing.domain.device_access import AccessDenied
 from guojing.infrastructure.persistence.agent_repository import SqlAlchemyAgentRepository
 from guojing.infrastructure.persistence.database import Database
 from guojing.infrastructure.persistence.device_repository import SqlAlchemyDeviceRepository
-from guojing.infrastructure.persistence.models import Base, DeviceRecord
+from guojing.infrastructure.persistence.models import Base, DeviceRecord, LegacyBase
 from guojing.infrastructure.runtime import ProcessLease
 from guojing.operations.backup import export_authorization, prune_backups, restore_authorization
 
@@ -22,6 +22,7 @@ def test_backup_excludes_content_and_restore_preserves_auth_but_pauses_analysis(
     tmp_path: Path,
 ) -> None:
     database, _repository, access = setup(tmp_path)
+    LegacyBase.metadata.create_all(database.engine)
     device, credential = activate(access)
     service = AgentService(SqlAlchemyAgentRepository(database))
     service.create_session(
@@ -105,6 +106,7 @@ def test_session_expiry_cascades_runs_and_steps_and_rejects_access(tmp_path: Pat
     from guojing.infrastructure.persistence.models import AgentRunRecord, GuidanceStepRecord
 
     database, _, _ = setup(tmp_path)
+    LegacyBase.metadata.create_all(database.engine)
     now = datetime.now(UTC)
     service = AgentService(SqlAlchemyAgentRepository(database), clock=lambda: now)
     session, token = service.create_session(
@@ -134,6 +136,7 @@ def test_completion_constraint_failure_rolls_back_run_and_session(tmp_path: Path
     from guojing.domain.agent_guidance import GuidanceDecision, GuidanceStatus
 
     database, _, _ = setup(tmp_path)
+    LegacyBase.metadata.create_all(database.engine)
     service = AgentService(SqlAlchemyAgentRepository(database))
     session, _ = service.create_session(
         client_session_id=uuid4(), goal="private", target_package="synthetic.app"

@@ -37,7 +37,9 @@ async def get_ready(request: Request) -> JSONResponse:
 
 @router.get("/internal/status", include_in_schema=False)
 async def internal_status(request: Request) -> JSONResponse:
-    if request.client is None or request.client.host not in {"127.0.0.1", "::1"}:
+    if not getattr(request.state, "local_socket", False) and (
+        request.client is None or request.client.host not in {"127.0.0.1", "::1"}
+    ):
         raise HTTPException(status_code=404)
     coordinator = request.app.state.agent_coordinator
     return JSONResponse(

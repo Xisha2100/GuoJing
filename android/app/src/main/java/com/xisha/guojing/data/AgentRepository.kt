@@ -23,18 +23,18 @@ import kotlinx.coroutines.flow.callbackFlow
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
 import okio.BufferedSink
 
 interface AgentRepository {
     suspend fun activate(access: DeviceAccess): DeviceActivation
+
+    suspend fun checkSession(session: AgentSessionHandle)
 
     suspend fun getTurn(session: AgentSessionHandle, clientTurnId: UUID): AgentRunSnapshot
 
@@ -64,23 +64,22 @@ interface AgentRepository {
 
 class AgentHttpException(val statusCode: Int, val code: String? = null) : IOException("Agent request failed")
 
-class HttpAgentRepository(
+internal class HttpAgentRepository(
     baseUrl: String,
     private val deviceStore: DeviceAccessStore,
-    client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(java.time.Duration.ofSeconds(10))
-        .readTimeout(java.time.Duration.ofSeconds(100))
-        .build(),
+    private val transport: FamilyTransport,
 ) : AgentRepository {
-    // Custom session headers must never follow a redirect to another origin.
-    private val client = client.newBuilder()
-        .retryOnConnectionFailure(false)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .callTimeout(java.time.Duration.ofSeconds(100))
-        .build()
-    private val baseUrl = (baseUrl.trimEnd('/') + "/").toHttpUrl()
-    private val eventSourceFactory = EventSources.createFactory(this.client)
+    private val baseUrl = (baseUrl.trimEnd('/') + "/").toHttpUrl().also {
+        require(it.isHttps && it.username.isEmpty() && it.password.isEmpty() &&
+            it.encodedPath == "/" && it.query == null && it.fragment == null)
+    }
+
+    override suspend fun checkSession(session: AgentSessionHandle) {
+        val request = Request.Builder()
+            .url(resolve("api/v1/agent/sessions/${session.sessionId}"))
+            .agentToken(session.accessToken).head().build()
+        executeText(request, requiredStatus = 204)
+    }
 
     override suspend fun activate(access: DeviceAccess): DeviceActivation {
         val body = buildJsonObject {
@@ -91,7 +90,7 @@ class HttpAgentRepository(
         }
         val request = Request.Builder().url(resolve("api/v1/devices/activate"))
             .post(body.toString().toRequestBody(JSON_MEDIA_TYPE)).build()
-        val root = Json.parseToJsonElement(executeText(request, authenticated = false)).jsonObject
+        val root = Json.parseToJsonElement(executeText(request, activation = access)).jsonObject
         require(root.getValue("schema_version").jsonPrimitive.content == "1.0")
         require(root.getValue("status").jsonPrimitive.content == "active")
         return DeviceActivation(
@@ -155,8 +154,9 @@ class HttpAgentRepository(
             .agentToken(accessToken)
             .header("Accept", "text/event-stream")
             .build()
-        val source = eventSourceFactory.newEventSource(
-            authorized(request),
+        val access = deviceAccess()
+        val source = transport.connect(access).events.newEventSource(
+            authorized(request, access),
             object : EventSourceListener() {
                 override fun onEvent(
                     eventSource: EventSource,
@@ -214,14 +214,23 @@ class HttpAgentRepository(
         )
     }
 
-    private suspend fun authorized(request: Request): Request {
-        val authorization = deviceStore.load()?.authorization
+    private suspend fun deviceAccess() =
+        deviceStore.load() ?: throw AgentHttpException(403, "installation_denied")
+
+    private fun authorized(request: Request, access: DeviceAccess): Request {
+        val authorization = access.authorization
             ?: throw AgentHttpException(401, "device_not_activated")
         return request.newBuilder().header("Authorization", authorization).build()
     }
 
-    private suspend fun executeText(request: Request, authenticated: Boolean = true): String {
-        val call = client.newCall(if (authenticated) authorized(request) else request)
+    private suspend fun executeText(
+        request: Request,
+        activation: DeviceAccess? = null,
+        requiredStatus: Int? = null,
+    ): String {
+        val access = activation ?: deviceAccess()
+        val client = transport.connect(access).client
+        val call = client.newCall(if (activation == null) authorized(request, access) else request)
         // Cancellation closes the socket, including while reading the response body.
         return suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
@@ -232,7 +241,9 @@ class HttpAgentRepository(
                 override fun onResponse(call: Call, response: Response) {
                     val result = runCatching {
                         response.use {
-                            if (!it.isSuccessful) throw httpError(it)
+                            if (!it.isSuccessful || (requiredStatus != null && it.code != requiredStatus)) {
+                                throw httpError(it)
+                            }
                             val source = it.body.source()
                             if (source.request(MAX_RESPONSE_CHARS.toLong() + 1)) {
                                 throw IOException("Agent response exceeds size limit")
@@ -249,7 +260,7 @@ class HttpAgentRepository(
     private suspend fun executeEmpty(request: Request) { executeText(request) }
 
     private fun httpError(response: Response): AgentHttpException {
-        val code = runCatching {
+        val code = response.header("X-Guojing-Error") ?: runCatching {
             val source = response.body.source()
             if (source.request(MAX_RESPONSE_CHARS.toLong() + 1)) return@runCatching null
             Json.parseToJsonElement(source.readUtf8()).jsonObject["detail"]
@@ -263,7 +274,7 @@ class HttpAgentRepository(
         require(
             resolved.scheme == baseUrl.scheme &&
                 resolved.host == baseUrl.host &&
-                resolved.port == baseUrl.port,
+                resolved.port == baseUrl.port && resolved.username.isEmpty() && resolved.password.isEmpty(),
         ) { "Agent endpoint must remain on the configured origin" }
         return resolved
     }

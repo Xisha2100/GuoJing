@@ -20,7 +20,11 @@ def setup(
     db = Database(f"sqlite:///{tmp_path / 'access.db'}")
     Base.metadata.create_all(db.engine)
     repo = SqlAlchemyDeviceRepository(db)
-    return db, repo, DeviceAccessService(repo, device_limit=limit, global_limit=limit)
+    return (
+        db,
+        repo,
+        DeviceAccessService(repo, maximum_devices=10, device_limit=limit, global_limit=limit),
+    )
 
 
 def activate(service: DeviceAccessService) -> tuple[UUID, str]:
@@ -133,3 +137,59 @@ def test_restart_refunds_reserved_but_preserves_started_charges(tmp_path: Path) 
         assert global_count == 1
     service.reserve(uuid4(), first)
     db.dispose()
+
+
+def test_retention_never_deletes_pending_usage_or_allows_old_invites(tmp_path: Path) -> None:
+    from guojing.infrastructure.persistence.models import InvitationRecord, RunReservationRecord
+
+    db, repo, _ = setup(tmp_path)
+    now = datetime(2026, 12, 19, 15, 58, tzinfo=UTC)
+    access = DeviceAccessService(repo, clock=lambda: now)
+    installation, secret = uuid4(), secrets.token_urlsafe(32)
+    code, unused = access.invite("A"), access.invite("B")
+    device = access.activate(code, installation, secret)
+    run = uuid4()
+    access.reserve(run, device.device_id)
+    try:
+        now += timedelta(minutes=5)
+        with pytest.raises(AccessDenied, match="invitation_expired"):
+            access.activate(code, installation, secret)
+        now += timedelta(minutes=25)
+        with pytest.raises(AccessDenied, match="invitation_expired"):
+            access.activate(unused, uuid4(), secrets.token_urlsafe(32))
+        now += timedelta(days=2)
+        access.purge_expired()
+        with db.new_session() as s:
+            assert s.scalar(select(InvitationRecord)) is None
+            assert len(s.scalars(select(DailyUsageRecord)).all()) == 2
+        access.finish(run)
+        access.finish(run)
+        with db.new_session() as s:
+            assert s.scalar(select(RunReservationRecord)) is None
+            assert [u.count for u in s.scalars(select(DailyUsageRecord))] == [0, 0]
+        access.purge_expired()
+        with db.new_session() as s:
+            assert s.scalar(select(DailyUsageRecord)) is None
+    finally:
+        db.dispose()
+
+
+def test_corrupt_reservation_blocks_recovery_without_forgiving_charges(tmp_path: Path) -> None:
+    from guojing.infrastructure.persistence.models import RunReservationRecord
+
+    db, repo, access = setup(tmp_path)
+    try:
+        device, _ = activate(access)
+        run = uuid4()
+        access.reserve(run, device)
+        with repo.transaction() as s:
+            reservation = s.get(RunReservationRecord, str(run))
+            assert reservation
+            reservation.status = "unexpected"
+        with pytest.raises(AccessDenied, match="invalid_accounting"):
+            access.recover()
+        with db.new_session() as s:
+            assert s.get(RunReservationRecord, str(run))
+            assert [u.count for u in s.scalars(select(DailyUsageRecord))] == [1, 1]
+    finally:
+        db.dispose()

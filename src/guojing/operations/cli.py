@@ -30,12 +30,14 @@ from guojing.operations.backup import (
     restore_authorization,
     upload_backup,
 )
+from guojing.operations.enrollment import renew, revoke
 
 
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("invite").add_argument("--label", required=True)
+    commands.add_parser("invite").add_argument("--label", required=True, choices=("A", "B"))
+    commands.add_parser("renew").add_argument("device_id", type=UUID)
     commands.add_parser("devices")
     commands.add_parser("usage")
     commands.add_parser("revoke").add_argument("device_id", type=UUID)
@@ -62,13 +64,19 @@ def parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = parser().parse_args()
     settings = Settings()
+    if settings.deployed and args.command in {"backup", "export", "prune-backups", "restore"}:
+        raise ValueError("family deployment disables authorization export and restore")
     database = Database(settings.database_url)
     repository = SqlAlchemyDeviceRepository(database)
     try:
         if args.command == "invite":
-            if not 1 <= len(args.label) <= 120:
-                raise ValueError("label must be 1..120 characters")
             print(DeviceAccessService(repository).invite(args.label))
+        elif args.command == "renew":
+            renew(repository, args.device_id, datetime.now(UTC))
+            print("ok")
+        elif args.command == "revoke":
+            revoke(repository, args.device_id)
+            print("Device disabled. Remove its certificate from the gateway and disconnect it.")
         elif args.command == "devices":
             with database.new_session() as db:
                 print(
@@ -100,14 +108,9 @@ def main() -> None:
                         }
                     )
                 )
-        elif args.command in {"pause", "resume", "drain", "revoke", "limit"}:
+        elif args.command in {"pause", "resume", "drain", "limit"}:
             with repository.transaction() as db:
-                if args.command == "revoke":
-                    device = db.get(DeviceRecord, str(args.device_id))
-                    if device is None:
-                        raise ValueError("device not found")
-                    device.revoked = True
-                elif args.command == "limit":
+                if args.command == "limit":
                     if args.count < 0:
                         raise ValueError("limit must be non-negative")
                     if args.scope == "global":
@@ -171,7 +174,7 @@ def main() -> None:
         elif args.command == "monitor":
             from guojing.operations.monitor import monitor
 
-            monitor(database)
+            monitor(database, deployed=settings.deployed)
     finally:
         database.dispose()
 

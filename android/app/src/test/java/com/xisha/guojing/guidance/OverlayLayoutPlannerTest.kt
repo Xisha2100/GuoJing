@@ -73,6 +73,40 @@ class OverlayLayoutPlannerTest {
     }
 
     @Test
+    fun card_and_action_bar_share_the_edge_opposite_the_target() {
+        for (top in listOf(0.03, 0.4, 0.54, 0.87)) {
+            val bounds = NormalizedTarget(0.1, top, 0.4, top + 0.06)
+            val layout = planner.plan(
+                1080, 2260, bounds, 2.6f,
+                displayHeight = 2400, viewportTop = 70,
+                contentHeight = 2500f, controlsHeight = 180, minimumCardHeight = 280f,
+            )
+            val target = requireNotNull(layout.targetRect)
+            if (planner.controlsAtTop(bounds)) {
+                assertTrue(layout.cardRect.top > 180)
+                assertTrue(layout.cardRect.bottom < target.top)
+                layout.arrowEnd?.let { assertTrue(it.y < target.top) }
+            } else {
+                assertTrue(layout.cardRect.bottom < 2260 - 180)
+                assertTrue(layout.cardRect.top > target.bottom)
+                layout.arrowEnd?.let { assertTrue(it.y > target.bottom) }
+            }
+        }
+    }
+
+    @Test
+    fun short_gap_omits_arrow_instead_of_drawing_over_the_target() {
+        val layout = planner.plan(
+            800, 400, NormalizedTarget(0.2, 0.36, 0.5, 0.46), 1f,
+            contentHeight = 300f, controlsHeight = 65, minimumCardHeight = 100f,
+        )
+        assertTrue(layout.cardRect.top >= layout.targetRect!!.bottom)
+        assertTrue(layout.cardRect.bottom < 335)
+        assertNull(layout.arrowEnd)
+        assertNull(layout.arrowStart)
+    }
+
+    @Test
     fun missing_anchor_still_provides_instruction_card_without_arrow() {
         val layout = planner.plan(1080, 2400, null, 3f)
 

@@ -1,5 +1,6 @@
 """HTTP API for asynchronous multimodal guidance agent runs."""
 
+import asyncio
 import base64
 import binascii
 import io
@@ -22,8 +23,9 @@ from guojing.application.agent.service import (
     AgentSessionClosed,
     AgentSessionConflict,
     AgentSessionNotFound,
+    SensitiveGoal,
 )
-from guojing.domain.agent_guidance import AgentRun, AgentSession, GuidanceDecision
+from guojing.domain.agent_guidance import SAFETY_STOP_CODE, AgentRun, AgentSession, GuidanceDecision
 from guojing.domain.device_access import AccessDenied, DeviceIdentity
 
 router = APIRouter(prefix="/api/v1/agent", tags=["visual guidance agent"])
@@ -155,7 +157,10 @@ async def create_session(payload: SessionCreateRequest, request: Request) -> Ses
             goal=payload.goal,
             target_package=payload.target_package,
             device_id=_device(request).device_id,
+            installation_id=_device(request).installation_id,
         )
+    except SensitiveGoal as error:
+        raise HTTPException(status_code=422, detail={"code": SAFETY_STOP_CODE}) from error
     except AgentSessionConflict as error:
         raise HTTPException(status_code=409, detail="client_session_id already exists") from error
     return SessionCreateResponse(session_id=session.session_id, access_token=token)
@@ -171,11 +176,14 @@ async def create_run(
 ) -> RunAcceptedResponse:
     service = _service(request)
     session = await _require_session(service, session_id, token, _device(request))
-    image = await run_db(_decode_and_validate_image, payload)
-    digest = sha256(image).hexdigest()
     try:
-        run, created = await run_db(
-            service.create_or_get_run,
+        if not service.session_is_active(session):
+            raise AgentSessionClosed
+        image = await run_db(_decode_and_validate_image, payload)
+        digest = sha256(image).hexdigest()
+        # The in-process index has no I/O. Do not abandon a newly created turn
+        # between registering it and taking responsibility for its reservation.
+        run, created = service.create_or_get_run(
             session=session,
             client_turn_id=payload.client_turn_id,
             image_sha256=digest,
@@ -184,6 +192,10 @@ async def create_run(
             screen_height=payload.screen_height,
             model_name=request.app.state.settings.deepseek_vision_model,
         )
+    except (AgentRunNotFound, AgentSessionNotFound) as error:
+        raise AccessDenied("session_not_found", 404) from error
+    except AgentSessionConflict as error:
+        raise AccessDenied("turn_conflict", 409) from error
     except AgentSessionClosed as error:
         raise HTTPException(status_code=409, detail="agent session is not active") from error
     if not created and (
@@ -200,15 +212,27 @@ async def create_run(
             await run_db(
                 request.app.state.device_access.reserve, run.run_id, _device(request).device_id
             )
-        except AccessDenied as error:
-            await run_db(service.fail_run, run, error.code, retryable=True)
-            raise
-        try:
             await _coordinator(request).submit(run=run, session=session, screenshot=image)
-        except AgentQueueFull as error:
+        except asyncio.CancelledError:
+            # run_db waits for the transaction even when the caller disconnects.
+            # Until submit returns, this request still owns the reservation.
+            service.cancel_run(run)
             await run_db(request.app.state.device_access.finish, run.run_id)
-            await run_db(service.fail_run, run, "queue_full", retryable=True)
+            raise
+        except AccessDenied as error:
+            service.fail_run(run, error.code, retryable=True)
+            raise
+        except AgentSessionClosed as error:
+            await run_db(request.app.state.device_access.finish, run.run_id)
+            raise AccessDenied("session_not_found", 404) from error
+        except AgentQueueFull as error:
+            service.fail_run(run, "queue_full", retryable=True)
+            await run_db(request.app.state.device_access.finish, run.run_id)
             raise AccessDenied("service_busy", 429, 5) from error
+        except Exception:
+            service.cancel_run(run)
+            await run_db(request.app.state.device_access.finish, run.run_id)
+            raise
     return RunAcceptedResponse(
         run_id=run.run_id,
         status=run.status.value,
@@ -220,15 +244,31 @@ def _device(request: Request) -> DeviceIdentity:
     return cast(DeviceIdentity, request.state.device)
 
 
+@router.head("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def check_session(session_id: UUID, request: Request, token: AgentToken = None) -> Response:
+    """A user-requested next step must still belong to a live, active session."""
+    service = _service(request)
+    session = await _require_session(service, session_id, token, _device(request))
+    if not service.session_is_active(session):
+        raise AccessDenied("session_not_found", 404)
+    return Response(status_code=204)
+
+
 @router.get("/sessions/{session_id}/turns/{client_turn_id}", response_model=RunResponse)
 async def get_turn(
     session_id: UUID, client_turn_id: UUID, request: Request, token: AgentToken = None
 ) -> RunResponse:
     service = _service(request)
     await _require_session(service, session_id, token, _device(request))
-    run = await run_db(service.get_run_by_turn, session_id, client_turn_id)
+    try:
+        run = await run_db(service.get_run_by_turn, session_id, client_turn_id)
+    except (AgentRunNotFound, AgentSessionNotFound) as error:
+        raise AccessDenied("session_not_found", 404) from error
     if run is None:
-        raise HTTPException(status_code=404, detail="agent run was not found")
+        current = await _require_session(service, session_id, token, _device(request))
+        if not service.session_is_active(current):
+            raise AccessDenied("session_not_found", 404)
+        raise AccessDenied("turn_not_found", 404)
     return RunResponse.from_domain(run)
 
 
@@ -248,7 +288,9 @@ async def get_run_events(
         async for run in _coordinator(request).events(run_id):
             try:
                 await run_db(
-                    request.app.state.device_access.require_active, _device(request).device_id
+                    request.app.state.device_access.require_active,
+                    _device(request).device_id,
+                    _device(request).installation_id,
                 )
                 await _require_run(_service(request), run_id, token, _device(request))
             except (AccessDenied, HTTPException):
@@ -284,11 +326,14 @@ async def _require_session(
 ) -> AgentSession:
     try:
         session = await run_db(service.require_session, session_id, token or "")
-        if session.device_id != device.device_id:
+        if (
+            session.device_id != device.device_id
+            or session.installation_id != device.installation_id
+        ):
             raise AgentSessionNotFound
         return session
     except AgentSessionNotFound as error:
-        raise HTTPException(status_code=404, detail="agent session was not found") from error
+        raise AccessDenied("session_not_found", 404) from error
 
 
 async def _require_run(
@@ -296,11 +341,14 @@ async def _require_run(
 ) -> tuple[AgentSession, AgentRun]:
     try:
         session, run = await run_db(service.get_authorized_run, run_id, token or "")
-        if session.device_id != device.device_id:
+        if (
+            session.device_id != device.device_id
+            or session.installation_id != device.installation_id
+        ):
             raise AgentRunNotFound
         return (session, run)
-    except AgentRunNotFound as error:
-        raise HTTPException(status_code=404, detail="agent run was not found") from error
+    except (AgentRunNotFound, AgentSessionNotFound) as error:
+        raise AccessDenied("session_not_found", 404) from error
 
 
 def _decode_and_validate_image(payload: RunCreateRequest) -> bytes:
@@ -310,18 +358,24 @@ def _decode_and_validate_image(payload: RunCreateRequest) -> bytes:
         raise HTTPException(status_code=422, detail="screenshot_base64 is invalid") from error
     if not image_bytes or len(image_bytes) > MAX_IMAGE_BYTES:
         raise HTTPException(status_code=422, detail="screenshot is empty or too large")
-    try:
-        with Image.open(io.BytesIO(image_bytes)) as image:
-            actual_format = image.format
-            actual_size = image.size
-            image.verify()
-    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as error:
-        raise HTTPException(status_code=422, detail="screenshot is not a valid image") from error
     expected_format = "JPEG" if payload.image_media_type == "image/jpeg" else "PNG"
-    if actual_format != expected_format:
-        raise HTTPException(status_code=422, detail="image_media_type does not match content")
-    if actual_size != (payload.screen_width, payload.screen_height):
-        raise HTTPException(status_code=422, detail="screen dimensions do not match image")
-    if max(actual_size) > MAX_IMAGE_DIMENSION:
-        raise HTTPException(status_code=422, detail="screenshot dimensions are too large")
+    try:
+        with Image.open(io.BytesIO(image_bytes), formats=(expected_format,)) as image:
+            if image.format != expected_format:
+                raise HTTPException(
+                    status_code=422, detail="image_media_type does not match content"
+                )
+            if image.size != (payload.screen_width, payload.screen_height):
+                raise HTTPException(status_code=422, detail="screen dimensions do not match image")
+            if max(image.size) > MAX_IMAGE_DIMENSION:
+                raise HTTPException(status_code=422, detail="screenshot dimensions are too large")
+            image.verify()
+    except (
+        UnidentifiedImageError,
+        OSError,
+        Image.DecompressionBombError,
+        ValueError,
+        SyntaxError,
+    ) as error:
+        raise HTTPException(status_code=422, detail="screenshot is not a valid image") from error
     return image_bytes

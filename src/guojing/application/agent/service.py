@@ -8,8 +8,10 @@ from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from guojing.application.agent.ports import AgentRepository
+from guojing.application.agent.context import MAX_HISTORY_STEPS
+from guojing.application.agent.ports import AgentRepository, SessionCache, TurnUnavailable
 from guojing.domain.agent_guidance import (
+    SAFETY_STOP_CODE,
     AgentRun,
     AgentRunStatus,
     AgentSession,
@@ -17,6 +19,7 @@ from guojing.domain.agent_guidance import (
     GuidanceDecision,
     GuidanceStep,
 )
+from guojing.domain.guidance_policy import goal_requires_stop
 
 
 class AgentSessionNotFound(LookupError):
@@ -25,6 +28,10 @@ class AgentSessionNotFound(LookupError):
 
 class AgentRunNotFound(LookupError):
     """The run is absent or inaccessible."""
+
+
+class SensitiveGoal(ValueError):
+    """A goal must be declined without storing or echoing the input."""
 
 
 class AgentSessionConflict(ValueError):
@@ -42,11 +49,16 @@ class AgentService:
         self,
         repository: AgentRepository,
         *,
-        session_ttl: timedelta = timedelta(hours=24),
+        session_ttl: timedelta = timedelta(hours=1),
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._repository = repository
-        self._session_ttl = session_ttl
+        self._session_ttl = min(session_ttl, timedelta(hours=1))
+        self._cache = repository if isinstance(repository, SessionCache) else None
+        if self._cache is not None:
+            if clock is not None:
+                self._cache.clock = clock
+            clock = self._cache.clock
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def create_session(
@@ -56,7 +68,10 @@ class AgentService:
         goal: str,
         target_package: str,
         device_id: UUID | None = None,
+        installation_id: UUID | None = None,
     ) -> tuple[AgentSession, str]:
+        if goal_requires_stop(goal):
+            raise SensitiveGoal(SAFETY_STOP_CODE)
         if self._repository.get_session_by_client_id(client_session_id) is not None:
             raise AgentSessionConflict("client_session_id already exists")
         now = self._now()
@@ -74,6 +89,7 @@ class AgentService:
             updated_at=now,
             expires_at=now + self._session_ttl,
             device_id=device_id,
+            installation_id=installation_id,
         )
         if not self._repository.create_session(session):
             raise AgentSessionConflict("client_session_id already exists")
@@ -101,11 +117,10 @@ class AgentService:
         screen_height: int,
         model_name: str,
     ) -> tuple[AgentRun, bool]:
-        if session.status is not AgentSessionStatus.ACTIVE:
+        if not self.session_is_active(session):
             raise AgentSessionClosed("agent session is not active")
-        existing = self._repository.get_run_by_turn(session.session_id, client_turn_id)
-        if existing is not None:
-            return existing, False
+        # The repository checks admission and the unique turn ID in the same transaction.
+        # A stale active snapshot must not admit even a duplicate POST after a safety stop.
         run = AgentRun(
             run_id=uuid4(),
             session_id=session.session_id,
@@ -125,7 +140,14 @@ class AgentService:
             completed_at=None,
         )
         if not self._repository.create_run(run):
-            existing = self._repository.get_run_by_turn(session.session_id, client_turn_id)
+            # A previous turn can close the session while this screenshot is being decoded.
+            current = self._repository.get_session(session.session_id)
+            if current is None or not self.session_is_active(current):
+                raise AgentSessionClosed("agent session is not active")
+            try:
+                existing = self._repository.get_run_by_turn(session.session_id, client_turn_id)
+            except TurnUnavailable as error:
+                raise AgentSessionClosed("agent turn is no longer available") from error
             if existing is None:
                 raise AgentSessionConflict("agent run could not be created")
             return existing, False
@@ -139,6 +161,12 @@ class AgentService:
             session = self.require_session(run.session_id, token)
         except AgentSessionNotFound as error:
             raise AgentRunNotFound("agent run was not found") from error
+        # A terminal transition may have retired this result during the token check.
+        if self._cache is not None:
+            latest = self._repository.get_run(run_id)
+            if latest is None:
+                raise AgentRunNotFound("agent run was not found")
+            run = latest
         return session, run
 
     def get_run(self, run_id: UUID) -> AgentRun | None:
@@ -148,16 +176,39 @@ class AgentService:
         return self._repository.get_session(session_id)
 
     def get_run_by_turn(self, session_id: UUID, client_turn_id: UUID) -> AgentRun | None:
-        return self._repository.get_run_by_turn(session_id, client_turn_id)
+        try:
+            run = self._repository.get_run_by_turn(session_id, client_turn_id)
+        except TurnUnavailable as error:
+            raise AgentRunNotFound("agent run was not found") from error
+        if run is None:
+            current = self._repository.get_session(session_id)
+            if current is None or not self.session_is_active(current):
+                raise AgentRunNotFound("agent run was not found")
+        return run
+
+    def accept_submission(self, run: AgentRun) -> None:
+        """Only queue admission, after quota checks, counts as new user activity."""
+        if self._cache is not None and not self._cache.accept_submission(run):
+            raise AgentSessionClosed("agent session is not active")
+
+    def clear_sessions(self) -> None:
+        if self._cache is not None:
+            self._cache.clear()
 
     def purge_expired(self) -> list[UUID]:
         return self._repository.purge_expired(self._now())
 
     def session_is_active(self, session: AgentSession) -> bool:
+        if self._cache is not None:
+            # A snapshot may predate another user's action, expiry or a terminal result.
+            live = self._repository.get_session(session.session_id)
+            if live is None:
+                return False
+            session = live
         return session.status is AgentSessionStatus.ACTIVE and session.expires_at > self._now()
 
     def get_history(self, session_id: UUID) -> Sequence[GuidanceStep]:
-        return self._repository.list_steps(session_id)
+        return self._repository.list_steps(session_id, limit=MAX_HISTORY_STEPS)
 
     def attach_sandbox(self, session: AgentSession, sandbox_id: str) -> AgentSession:
         updated = replace(session, sandbox_id=sandbox_id, updated_at=self._now())
@@ -170,7 +221,10 @@ class AgentService:
         return updated
 
     def retry_run(self, run: AgentRun) -> AgentRun:
-        if run.status is not AgentRunStatus.FAILED or not run.retryable:
+        if self._cache is not None or run.status is not AgentRunStatus.FAILED or not run.retryable:
+            return run
+        session = self._repository.get_session(run.session_id)
+        if session is None or not self.session_is_active(session):
             return run
         updated = replace(
             run,
@@ -193,6 +247,21 @@ class AgentService:
         duration_ms: int,
     ) -> AgentRun:
         now = self._now()
+        if decision.safety_stop:
+            stopped = replace(
+                run,
+                status=AgentRunStatus.FAILED,
+                result=None,
+                error_code=SAFETY_STOP_CODE,
+                retryable=False,
+                duration_ms=duration_ms,
+                completed_at=now,
+            )
+            closed = replace(
+                session, status=AgentSessionStatus.CLOSED, sandbox_id=None, updated_at=now
+            )
+            self._repository.complete_run(stopped, None, closed)
+            return stopped
         updated = replace(
             run,
             status=AgentRunStatus.COMPLETED,
@@ -256,8 +325,6 @@ class AgentService:
         return updated
 
     def close_session(self, session: AgentSession) -> AgentSession:
-        if session.status is AgentSessionStatus.CLOSED:
-            return session
         updated = replace(
             session,
             status=AgentSessionStatus.CLOSED,

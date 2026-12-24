@@ -39,6 +39,7 @@ async def test_ten_concurrent_devices_receive_bounded_results_and_service_recove
     settings = Settings(
         environment=AppEnvironment.TEST,
         database_url=f"sqlite:///{tmp_path / 'load.db'}",
+        device_maximum=10,
         agent_max_concurrency=2,
         agent_queue_capacity=8,
     )

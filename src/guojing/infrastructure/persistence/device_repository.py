@@ -3,10 +3,10 @@
 import hmac
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from guojing.domain.device_access import (
@@ -15,7 +15,6 @@ from guojing.domain.device_access import (
     quota_day,
     seconds_until_reset,
 )
-from guojing.infrastructure.persistence.agent_repository import _as_utc
 from guojing.infrastructure.persistence.database import Database
 from guojing.infrastructure.persistence.models import (
     DailyUsageRecord,
@@ -60,6 +59,8 @@ class SqlAlchemyDeviceRepository:
             invite = db.get(InvitationRecord, invite_digest)
             if invite is None:
                 raise AccessDenied("invalid_invitation", 401)
+            if _as_utc(invite.expires_at) <= now:
+                raise AccessDenied("invitation_expired", 403)
             if invite.device_id is not None:
                 device = _active(db, UUID(invite.device_id), now)
                 if device.installation_id != str(installation_id) or not hmac.compare_digest(
@@ -68,8 +69,6 @@ class SqlAlchemyDeviceRepository:
                 ):
                     raise AccessDenied("invitation_already_used", 409)
                 return _identity(device)
-            if _as_utc(invite.expires_at) <= now:
-                raise AccessDenied("invitation_expired", 403)
             if (
                 db.scalar(
                     select(DeviceRecord).where(
@@ -103,6 +102,7 @@ class SqlAlchemyDeviceRepository:
             )
             db.add(device)
             invite.device_id = device.device_id
+            invite.expires_at = now + timedelta(minutes=5)
             return _identity(device)
 
     def authenticate(self, device_id: UUID, digest: str, now: datetime) -> DeviceIdentity:
@@ -112,9 +112,24 @@ class SqlAlchemyDeviceRepository:
                 raise AccessDenied("invalid_device_credentials", 401)
             return _identity(_active(db, device_id, now))
 
-    def require_active(self, device_id: UUID, now: datetime) -> None:
+    def require_active(
+        self, device_id: UUID, now: datetime, installation_id: UUID | None = None
+    ) -> None:
         with self.database.new_session() as db:
-            _active(db, device_id, now)
+            device = _active(db, device_id, now)
+            if installation_id is not None and device.installation_id != str(installation_id):
+                raise AccessDenied("installation_denied")
+
+    def purge_expired(self, now: datetime) -> None:
+        """Retain today and yesterday in Beijing, protecting pending accounting."""
+        with self.transaction() as db:
+            db.execute(delete(InvitationRecord).where(InvitationRecord.expires_at <= now))
+            db.execute(
+                delete(DailyUsageRecord).where(
+                    DailyUsageRecord.day < quota_day(now - timedelta(days=1)),
+                    DailyUsageRecord.day.not_in(select(RunReservationRecord.day)),
+                )
+            )
 
     def reserve(
         self,
@@ -129,17 +144,30 @@ class SqlAlchemyDeviceRepository:
             if _setting(db, "paused", "0") != "0":
                 raise AccessDenied("service_paused", 503, 60)
             existing = db.get(RunReservationRecord, str(run_id))
-            if existing is not None and existing.status in {"reserved", "started"}:
+            if existing is not None:
+                if existing.device_id != str(device_id) or existing.status not in {
+                    "reserved",
+                    "started",
+                }:
+                    raise AccessDenied("invalid_accounting", 503)
                 return
             busy = db.scalar(
                 select(RunReservationRecord).where(
                     RunReservationRecord.device_id == str(device_id),
-                    RunReservationRecord.status.in_(["reserved", "started"]),
                 )
             )
             if busy is not None:
+                if busy.status not in {"reserved", "started"}:
+                    raise AccessDenied("invalid_accounting", 503)
                 raise AccessDenied("device_run_in_progress", 409)
             day = quota_day(now)
+            configured_global = _setting(db, "global_limit", str(global_limit))
+            if (
+                not configured_global.isascii()
+                or not configured_global.isdecimal()
+                or len(configured_global) > 19
+            ):
+                raise AccessDenied("invalid_accounting", 503)
             limits = [
                 (
                     str(device_id),
@@ -148,7 +176,7 @@ class SqlAlchemyDeviceRepository:
                 ),
                 (
                     "global",
-                    int(_setting(db, "global_limit", str(global_limit))),
+                    int(configured_global),
                     "global_daily_quota_exhausted",
                 ),
             ]
@@ -157,6 +185,8 @@ class SqlAlchemyDeviceRepository:
                 if usage is None:
                     usage = DailyUsageRecord(day=day, scope=scope, count=0)
                     db.add(usage)
+                if usage.count < 0 or limit < 0:
+                    raise AccessDenied("invalid_accounting", 503)
                 if usage.count >= limit:
                     raise AccessDenied(code, 429, seconds_until_reset(now))
                 usage.count += 1
@@ -187,11 +217,7 @@ class SqlAlchemyDeviceRepository:
 
     def recover(self) -> None:
         with self.transaction() as db:
-            for item in db.scalars(
-                select(RunReservationRecord).where(
-                    RunReservationRecord.status.in_(["reserved", "started"]),
-                )
-            ):
+            for item in db.scalars(select(RunReservationRecord)).all():
                 _finish(db, item)
 
     def accepting(self) -> bool:
@@ -200,12 +226,19 @@ class SqlAlchemyDeviceRepository:
 
 
 def _finish(db: Session, item: RunReservationRecord) -> None:
-    if item.status == "reserved":
-        for scope in (item.device_id, "global"):
-            usage = db.get(DailyUsageRecord, (item.day, scope))
-            if usage is not None:
-                usage.count = max(0, usage.count - 1)
-    item.status = "finished"
+    if item.status not in {"reserved", "started"}:
+        raise AccessDenied("invalid_accounting", 503)
+    for scope in (item.device_id, "global"):
+        usage = db.get(DailyUsageRecord, (item.day, scope))
+        if usage is None or usage.count < 1:
+            raise AccessDenied("invalid_accounting", 503)
+        if item.status == "reserved":
+            usage.count -= 1
+    db.delete(item)
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def _active(db: Session, device_id: UUID, now: datetime) -> DeviceRecord:

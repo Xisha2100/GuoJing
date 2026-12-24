@@ -32,6 +32,24 @@ def test_completed_result_rejects_target() -> None:
         )
 
 
+@pytest.mark.parametrize("status", [GuidanceStatus.CONTINUE, GuidanceStatus.COMPLETED])
+def test_safety_stop_cannot_advance_or_complete_a_task(status: GuidanceStatus) -> None:
+    target = NormalizedTarget(0.1, 0.2, 0.3, 0.4) if status is GuidanceStatus.CONTINUE else None
+    with pytest.raises(ValueError, match="safety stop"):
+        GuidanceDecision(status, "继续", target, 1.0, safety_stop=True)
+
+
+def test_safety_stop_cannot_mark_a_target() -> None:
+    with pytest.raises(ValueError, match="must not contain"):
+        GuidanceDecision(
+            GuidanceStatus.CANNOT_DETERMINE,
+            None,
+            NormalizedTarget(0.1, 0.2, 0.3, 0.4),
+            0.0,
+            safety_stop=True,
+        )
+
+
 @pytest.mark.parametrize(
     "status",
     [GuidanceStatus.COMPLETED, GuidanceStatus.CANNOT_DETERMINE],
@@ -46,3 +64,4 @@ def test_terminal_results_are_valid_without_target(status: GuidanceStatus) -> No
 
     assert result.status is status
     assert result.target is None
+    assert result.safety_stop is False

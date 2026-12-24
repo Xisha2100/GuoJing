@@ -1,21 +1,18 @@
 package com.xisha.guojing.observation
 
 import android.accessibilityservice.AccessibilityService
-import android.app.AlertDialog
+import android.app.Dialog
 import android.app.KeyguardManager
 import android.graphics.Bitmap
 import android.hardware.HardwareBuffer
 import android.hardware.display.DisplayManager
-import android.text.InputFilter
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityWindowInfo
-import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.TextView
 import android.widget.Toast
 import com.xisha.guojing.guidance.AccessibilityGuidanceOverlayController
+import com.xisha.guojing.guidance.GoalInputView
 import com.xisha.guojing.guidance.OverlayActions
 import com.xisha.guojing.guidance.OverlayPresentation
 import com.xisha.guojing.model.CapturedScreen
@@ -35,10 +32,10 @@ import kotlinx.coroutines.withContext
 
 class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
     private var overlayController: AccessibilityGuidanceOverlayController? = null
-    private var presentation: OverlayPresentation = OverlayPresentation.Entry
+    private var presentation: OverlayPresentation = OverlayPresentation.Hidden
     private var actions: OverlayActions? = null
     private var captureInProgress = false
-    private var goalDialog: AlertDialog? = null
+    private var goalDialog: Dialog? = null
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var lastDisplayGeometry: Triple<Int, Int, Int>? = null
     private val displayListener = object : DisplayManager.DisplayListener {
@@ -62,32 +59,51 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
         return Triple(bounds.width(), bounds.height(), currentRotation())
     }
 
-    private fun invalidateObservation() {
-        actions?.onTargetLeft()
+    private fun invalidateObservation(geometryChanged: Boolean = true) {
+        // Unrelated refreshes must not reset reading position or a pending loading notice.
+        val removeTarget = presentation is OverlayPresentation.Guidance
+        if (geometryChanged || removeTarget) overlayController?.temporarilyHide()
+        actions?.onPageChanged()
         val old = presentation
         if (old is OverlayPresentation.Guidance) {
-            presentation = OverlayPresentation.Retry(old.targetPackage, "界面已变化，请重新识别")
+            presentation = OverlayPresentation.Retry(old.targetPackage, "页面变了。请检查当前页面后再试。")
         }
-        overlayController?.temporarilyHide()
     }
 
     private suspend fun awaitCaptureReady(target: TargetApp) {
         val ready = ObservationPolicy.awaitReady {
-            ObservationPolicy.captureReady(
-                isTargetCurrent(target),
-                goalDialog != null || windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD },
-                getSystemService(KeyguardManager::class.java).isKeyguardLocked,
-            )
+            when (captureReadiness(target.packageName, target.windowId, goalDialog != null)) {
+                CaptureReadiness.Waiting -> false
+                CaptureReadiness.Unsafe -> throw UnsafeScreenException()
+                CaptureReadiness.Ready -> true
+            }
         }
         if (ready) return
         throw ScreenCaptureException("Input or target window is not ready")
     }
 
+    private fun verifyCapturedWindow(targetPackage: String, windowId: Int, rotation: Int) {
+        when (captureReadiness(targetPackage, windowId, goalDialog != null)) {
+            CaptureReadiness.Waiting -> throw ScreenCaptureException("Input or target window changed")
+            CaptureReadiness.Unsafe -> throw UnsafeScreenException()
+            CaptureReadiness.Ready -> check(currentRotation() == rotation)
+        }
+    }
+
     private var previousPackage: String? = null
     private var previousWindowId: Int? = null
+    private val entryActions = object : OverlayActions {
+        override fun onPrimaryAction() = openGoalInput()
+        override fun onReplay() {}
+        override fun onEndSession() {}
+    }
 
     override fun showMessage(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+
+    override fun setSpeechAvailable(available: Boolean) {
+        overlayController?.setSpeechAvailable(available)
     }
 
     override fun showSpeechRange(start: Int, end: Int) {
@@ -106,21 +122,23 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (presentation is OverlayPresentation.Hidden) return
-        val current = foregroundPackage()
-        if (current != previousPackage && goalDialog == null) {
-            previousPackage = current
+        // Only this event shares its metadata read. Capture and display checks read afresh.
+        val current = foregroundWindow()
+        if (current?.packageName != previousPackage && goalDialog == null) {
+            previousPackage = current?.packageName
             actions?.onTargetLeft()
         }
-        val windowId = foregroundWindow()?.id
+        val windowId = current?.id
         val windowChanged = previousWindowId != null && previousWindowId != windowId
         previousWindowId = windowId
         if (goalDialog == null && ObservationPolicy.invalidates(
                 event.packageName?.toString() == presentation.targetPackage(),
-                event.eventType in setOf(AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                    AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED),
+                event.eventType == AccessibilityEvent.TYPE_VIEW_SCROLLED ||
+                    event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
                 windowChanged,
-            )) invalidateObservation()
-        updateOverlayVisibility()
+            )) invalidateObservation(geometryChanged = false)
+        updateOverlayVisibility(current?.packageName)
     }
 
     override fun onInterrupt() {
@@ -130,29 +148,32 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
     override suspend fun capture(targetPackage: String): CapturedScreen {
         check(!captureInProgress)
         captureInProgress = true
-        overlayController?.temporarilyHide()
         try {
+            // A GONE accessibility window can outlive its root. Detach both windows so
+            // our own stale overlay cannot look like an unidentified app over the target.
+            overlayController?.hide()
             delay(OVERLAY_SETTLE_MILLIS)
-            check(foregroundPackage() == targetPackage) {
+            val clear = ObservationPolicy.awaitOverlayRemoval {
+                windows.any { it.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+            }
+            if (!clear) throw UnsafeScreenException()
+            val current = checkNotNull(foregroundWindow())
+            check(current.packageName == targetPackage) {
                 "Target application is not in the foreground"
             }
-            val windowId = checkNotNull(foregroundWindow()).id
+            val windowId = current.id
             val rotation = currentRotation()
             awaitCaptureReady(TargetApp(targetPackage, targetPackage, windowId))
             val raw = takeRawScreenshot()
             var encoded: CapturedScreen? = null
             try {
                 raw.use {
+                    verifyCapturedWindow(targetPackage, windowId, rotation)
                     withContext(Dispatchers.Default) {
                         encoded = encodeScreenshot(it, rotation, windowId)
                     }
                 }
-                check(
-                    foregroundPackage() == targetPackage && currentRotation() == rotation &&
-                        foregroundWindow()?.id == windowId &&
-                        !windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } &&
-                        !getSystemService(KeyguardManager::class.java).isKeyguardLocked
-                )
+                verifyCapturedWindow(targetPackage, windowId, rotation)
                 return requireNotNull(encoded)
             } catch (error: Throwable) {
                 encoded?.erase()
@@ -178,19 +199,24 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
 
     override fun isTargetCurrent(app: TargetApp): Boolean {
         val current = foregroundWindow() ?: return false
-        return current.root?.packageName?.toString() == app.packageName &&
+        return current.packageName == app.packageName &&
             (app.windowId == null || current.id == app.windowId)
     }
+
+    override fun canRestart(app: TargetApp): Boolean =
+        captureReadiness(app.packageName, app.windowId, goalDialog != null) == CaptureReadiness.Ready
 
     override fun isDisplayCurrent(
         targetPackage: String,
         displayWidth: Int,
         displayHeight: Int,
         rotation: Int,
-    ): Boolean {
+    ): Boolean = matchesGeometry(displayWidth, displayHeight, rotation) &&
+        captureReadiness(targetPackage, null, goalDialog != null) == CaptureReadiness.Ready
+
+    private fun matchesGeometry(displayWidth: Int, displayHeight: Int, rotation: Int): Boolean {
         val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
-        return foregroundPackage() == targetPackage &&
-            bounds.width() == displayWidth &&
+        return bounds.width() == displayWidth &&
             bounds.height() == displayHeight &&
             currentRotation() == rotation
     }
@@ -206,7 +232,7 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
         super.onDestroy()
     }
 
-    private fun updateOverlayVisibility() {
+    private fun updateOverlayVisibility(foreground: String? = foregroundWindow()?.packageName) {
         if (getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             goalDialog?.dismiss()
             overlayController?.temporarilyHide()
@@ -214,118 +240,101 @@ class GuoJingAccessibilityService : AccessibilityService(), AccessibilityHost {
             return
         }
         if (goalDialog != null) return
-        if (captureInProgress) {
-            overlayController?.temporarilyHide()
-            return
-        }
+        if (captureInProgress) return
         val value = presentation
         if (value is OverlayPresentation.Hidden) {
             overlayController?.hide()
             return
         }
-        val foreground = foregroundPackage()
         if (foreground == null || foreground == packageName) {
             overlayController?.temporarilyHide()
             return
         }
         if (value is OverlayPresentation.Entry || foreground != value.targetPackage()) {
-            overlayController?.present(OverlayPresentation.Entry, object : OverlayActions {
-                override fun onPrimaryAction() = openGoalInput()
-                override fun onReplay() {}
-                override fun onEndSession() {}
-            })
+            overlayController?.present(OverlayPresentation.Entry, entryActions)
             return
         }
-        if (foregroundPackage() == value.targetPackage()) {
-            val visible = if (value is OverlayPresentation.Guidance && !isDisplayCurrent(
-                    value.targetPackage, value.displayWidth, value.displayHeight, value.rotation,
-                )
-            ) {
-                invalidateObservation()
-                presentation
-            } else {
-                value
-            }
-            overlayController?.present(visible, requireNotNull(actions))
+        val visible = if (value is OverlayPresentation.Guidance && !matchesGeometry(
+                value.displayWidth, value.displayHeight, value.rotation,
+            )
+        ) {
+            invalidateObservation()
+            presentation
         } else {
-            overlayController?.temporarilyHide()
+            value
         }
+        overlayController?.present(visible, requireNotNull(actions))
     }
 
-    private fun foregroundWindow(): AccessibilityWindowInfo? = windows.firstOrNull {
-        it.type == AccessibilityWindowInfo.TYPE_APPLICATION && (it.isFocused || it.isActive) &&
-            it.root?.packageName?.toString() !in setOf(packageName, "com.android.systemui")
-    }
+    private data class ForegroundWindow(val packageName: String, val id: Int)
 
-    private fun foregroundPackage(): String? = foregroundWindow()?.root?.packageName?.toString()
+    private fun foregroundWindow(): ForegroundWindow? {
+        for (window in windows) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION ||
+                !(window.isFocused || window.isActive)
+            ) continue
+            val owner = window.root?.packageName?.toString() ?: return null
+            if (owner == packageName || owner == "com.android.systemui") continue
+            return ForegroundWindow(owner, window.id)
+        }
+        return null
+    }
 
     private fun openGoalInput() {
         if (goalDialog != null) return
         val window = foregroundWindow() ?: return
-        val targetPackage = window.root?.packageName?.toString() ?: return
+        val targetPackage = window.packageName
         val windowId = window.id
-        val label = runCatching {
-            packageManager.getApplicationLabel(packageManager.getApplicationInfo(targetPackage, 0)).toString()
-        }.getOrDefault(targetPackage)
+        val label = targetAppLabel(targetPackage) { owner ->
+            packageManager.getApplicationLabel(packageManager.getApplicationInfo(owner, 0))
+        }
         actions?.onTargetLeft()
         overlayController?.temporarilyHide()
-        val input = EditText(this).apply {
-            hint = "例如：帮我找到扫一扫"
-            filters = arrayOf(InputFilter.LengthFilter(500))
-            minLines = 2
-            maxLines = 5
+        val target = TargetApp(targetPackage, label, windowId)
+        val dialog = Dialog(this, android.R.style.Theme_Material_Light_Dialog_NoActionBar)
+        val panel = GoalInputView(dialog.context)
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+            setBackgroundDrawableResource(android.R.color.transparent)
+            setSoftInputMode(
+                WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                    WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN,
+            )
         }
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = (20 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
-            addView(TextView(this@GuoJingAccessibilityService).apply { text = "当前应用：$label" })
-            addView(input)
-            addView(TextView(this@GuoJingAccessibilityService).apply {
-                text = "开始后会上传当前截图，生成一步指引。"
-            })
-        }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("你想完成什么？")
-            .setView(body)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("开始指引", null)
-            .create()
-        dialog.window?.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
         dialog.setOnDismissListener {
             goalDialog = null
             updateOverlayVisibility()
         }
-        goalDialog = dialog
-        dialog.show()
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        input.requestFocus()
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val goal = input.text.toString().trim()
-            if (goal.isBlank()) {
-                input.error = "请先输入目标"
-            } else {
-                getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-                    .hideSoftInputFromWindow(input.windowToken, 0)
-                dialog.dismiss()
-                serviceScope.launch {
-                    try {
-                        awaitCaptureReady(TargetApp(targetPackage, label, windowId))
-                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        showMessage("键盘或目标界面尚未就绪，请重新开始")
-                        return@launch
-                    }
-                    val current = foregroundWindow()
-                    if (current?.id == windowId && foregroundPackage() == targetPackage) {
-                        actions?.onStartInApp(TargetApp(targetPackage, label, window.id), goal)
-                    } else {
-                        Toast.makeText(this@GuoJingAccessibilityService, "应用已切换，请重新点击悬浮入口", Toast.LENGTH_SHORT).show()
-                    }
+        panel.bind(label, dialog::dismiss) { goal ->
+            getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                .hideSoftInputFromWindow(panel.input.windowToken, 0)
+            dialog.dismiss()
+            serviceScope.launch {
+                try {
+                    awaitCaptureReady(target)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: UnsafeScreenException) {
+                    showMessage(UnsafeScreenException.MESSAGE)
+                    return@launch
+                } catch (_: Exception) {
+                    showMessage("键盘或目标界面尚未就绪，请重新开始")
+                    return@launch
+                }
+                if (foregroundWindow() == window) {
+                    actions?.onStartInApp(target, goal)
+                } else {
+                    showMessage("应用已切换，请重新点击悬浮入口")
                 }
             }
         }
+        goalDialog = dialog
+        panel.requestFocus()
+        dialog.show()
+        val metrics = resources.displayMetrics
+        val width = minOf(metrics.widthPixels - 36 * metrics.density, 520 * metrics.density)
+        dialog.window?.setLayout(width.roundToInt(), WindowManager.LayoutParams.WRAP_CONTENT)
     }
 
     private suspend fun takeRawScreenshot(): RawScreenshot = suspendCancellableCoroutine {

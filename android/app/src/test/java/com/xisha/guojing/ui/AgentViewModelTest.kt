@@ -253,6 +253,10 @@ class AgentViewModelTest {
             }
         }
 
+        override suspend fun exportPairingRequest() = "csr"
+        override suspend fun importPairingCertificate(pem: String) = true
+        override fun readHome(text: String?) = Unit
+
         override fun setEntryEnabled(enabled: Boolean) {
             entryChanges.add(enabled)
             state.value = state.value.copy(entryEnabled = enabled)

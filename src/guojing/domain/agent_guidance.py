@@ -5,6 +5,8 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
+SAFETY_STOP_CODE = "safety_stop"
+
 
 class AgentSessionStatus(StrEnum):
     """Lifecycle of one user goal across several screenshots."""
@@ -57,10 +59,13 @@ class GuidanceDecision:
     instruction: str | None
     target: NormalizedTarget | None
     confidence: float
+    safety_stop: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.confidence <= 1.0:
             raise ValueError("confidence must be between zero and one")
+        if self.safety_stop and self.status is not GuidanceStatus.CANNOT_DETERMINE:
+            raise ValueError("a safety stop requires cannot_determine")
         if self.status is GuidanceStatus.CONTINUE:
             if self.instruction is None or not self.instruction.strip():
                 raise ValueError("continue guidance requires an instruction")
@@ -88,6 +93,7 @@ class AgentSession:
     updated_at: datetime
     expires_at: datetime
     device_id: UUID | None = None
+    installation_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

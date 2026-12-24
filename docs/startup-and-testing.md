@@ -11,17 +11,17 @@ docker pull python:3.12-slim
 uv run uvicorn guojing.main:app --reload
 ```
 
-本地默认 `sqlite:///./data/guojing.db`，SQLite WAL 在迁移时开启。第二个连接同一数据库的 API 进程会因独占锁而拒绝启动。`GET /health` 只说明进程可响应；`GET /ready` 检查数据库、迁移、模型配置和处理协程，不调用模型。旧链路另检查 Docker 镜像，生产须使用部署手册中的 rootless Docker、固定镜像 digest 与受限配置。未知引擎值启动失败；切换需重启服务，没有请求级自动回退，也无需数据库迁移。
+本地默认 `sqlite:///./data/family.db`。首次升级前先把现有 `.env.local` 中的旧路径切到新空库。家庭版迁移会拒绝已有试点数据的库。SQLite WAL 在迁移时开启。第二个连接同一数据库的 API 进程会因独占锁而拒绝启动。`GET /health` 只说明进程可响应；`GET /ready` 检查数据库、迁移、模型配置和处理协程，不调用模型。旧链路另检查 Docker 镜像，生产须使用部署手册中的 rootless Docker、固定镜像 digest 与受限配置。未知引擎值启动失败；切换需重启服务，没有请求级自动回退，也无需数据库迁移。
 
 ## 邀请及接口验证
 
 ```sh
-uv run guojing-admin invite --label my-test-phone
+uv run guojing-admin invite --label A
 uv run guojing-admin devices
 uv run guojing-admin usage
 ```
 
-Android 设置页保存邀请码时不联网；确认目标后才用本次安装 UUID 与客户端生成的随机秘密兑换设备。`POST /api/v1/devices/activate` 请求体字段为 `schema_version=1.0`、`invitation_code`、`installation_id`、`device_secret`。相同三元组可重复提交，返回同一设备；其他安装不能重用邀请码。开发时可用脚本生成 UUID 和秘密，且不得在 shell 历史或日志记录真实凭据。
+本机 HTTP 只用于后端调试。Android 联调须先完成[独立的客户端证书签发与白名单安装](deployment-aliyun-ecs.md)。配对与保存邀请码均不联网，确认目标后才用本次安装 UUID 与客户端生成的随机秘密兑换设备。`POST /api/v1/devices/activate` 请求体字段为 `schema_version=1.0`、`invitation_code`、`installation_id`、`device_secret`。邀请码在 30 分钟内首次兑换，成功后相同三元组可在 5 分钟内重取结果。其他安装不能重用邀请码。开发时可用脚本生成 UUID 和秘密，且不得在 shell 历史或日志记录真实凭据。
 
 所有 `/api/v1/agent/*` 请求需 `Authorization: Bearer <device_id>.<secret>`。已有会话的 run、GET、SSE、DELETE 还需 `X-Agent-Session-Token`。创建会话的请求示例：
 
@@ -31,7 +31,9 @@ Android 设置页保存邀请码时不联网；确认目标后才用本次安装
 
 创建 run 仍使用 `client_turn_id`、`image_media_type`、`screen_width`、`screen_height`、`screenshot_base64`。图片接受 JPEG/PNG，解码后最多 8 MiB，单边最多 4096 像素；后端按实际接收的 HTTP 字节限制为 12 MiB。上传响应丢失时，用 `GET /api/v1/agent/sessions/{session_id}/turns/{client_turn_id}` 查原任务；重复提交相同编号不再执行模型。新的模型执行使用新编号。SSE `/api/v1/agent/runs/{run_id}/events` 与 `GET /api/v1/agent/runs/{run_id}` 返回同一状态。
 
-邀请码兑换按 IP 限制每分钟 5 次，创建设备任务每分钟 6 次。单设备同时仅一个未完成任务。额度在入队时预留；开始模型调用前排队超时、取消或拒绝会退还。模型调用后即使失败也计一次。北京时间零点换日。实际成本还要结合每轮 token 汇总和模型价格估算。
+后续每一步在截图前调用 `HEAD /api/v1/agent/sessions/{session_id}`，收到 204 才可继续。查询轮次仅 `404 turn_not_found` 可在用户再次点击后重截，其他 404 结束旧会话。
+
+邀请码兑换按已核验的安装标识限制每分钟 5 次，本地开发按 IP 限制每分钟 5 次，创建设备任务每分钟 6 次。单设备同时仅一个未完成任务。额度在入队时预留；开始模型调用前排队超时、取消或拒绝会退还。模型调用后即使失败也计一次。北京时间零点换日。实际成本还要结合每轮 token 汇总和模型价格估算。
 
 ## 检查命令
 
@@ -60,4 +62,4 @@ GUOJING_GUIDANCE_ENGINE=bounded GUOJING_RUN_DEEPSEEK_EVALUATION=1 uv run pytest 
 
 ## 故障及恢复
 
-`GET /ready` 返回 503 时，先在服务器本机看 `/internal/status` 与 `journalctl -u guojing`，然后检查数据库迁移版本、磁盘、模型配置和工作协程。旧链路再检查 rootless Docker socket 与镜像；其容器清理失败会停止接受新分析，排除 Docker 故障后按部署手册重启服务清理同部署标签的遗留容器。新链路不会因 Docker 未安装而不可就绪。备份只包含设备授权和每日用量；恢复后会话须重新开始，并用 `guojing-admin resume --reconciled` 人工解除暂停。
+`GET /ready` 返回 503 时，先在服务器本机看 `/internal/status` 与 `journalctl -u guojing`，然后检查数据库迁移版本、磁盘、模型配置和工作协程。旧链路再检查 rootless Docker socket 与镜像；其容器清理失败会停止接受新分析，排除 Docker 故障后按部署手册重启服务清理同部署标签的遗留容器。新链路不会因 Docker 未安装而不可就绪。家庭版生产不提供 OSS 自动备份和授权恢复。API 重启后需重新开始会话，授权库丢失时需撤销旧身份、重新配对。

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import io
+import json
 import time
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -23,13 +24,21 @@ from guojing.domain.agent_guidance import (
     GuidanceStep,
     NormalizedTarget,
 )
-from guojing.infrastructure.persistence.agent_repository import SqlAlchemyAgentRepository
+from guojing.domain.guidance_policy import safety_stop
 from guojing.infrastructure.persistence.database import Database
+from guojing.infrastructure.persistence.memory_agent_repository import MemoryAgentRepository
 from guojing.infrastructure.persistence.models import Base
 from guojing.main import create_app
 
 
 class FakeAgent:
+    decision = GuidanceDecision(
+        status=GuidanceStatus.CONTINUE,
+        instruction="点击中间的蓝色按钮",
+        target=NormalizedTarget(left=0.2, top=0.3, right=0.8, bottom=0.6),
+        confidence=0.95,
+    )
+
     async def analyze(
         self,
         *,
@@ -42,12 +51,7 @@ class FakeAgent:
         del session, history, sandbox
         assert screenshot.startswith(b"\x89PNG")
         assert image_media_type == "image/png"
-        return GuidanceDecision(
-            status=GuidanceStatus.CONTINUE,
-            instruction="点击中间的蓝色按钮",
-            target=NormalizedTarget(left=0.2, top=0.3, right=0.8, bottom=0.6),
-            confidence=0.95,
-        )
+        return self.decision
 
 
 class SequencedAgent:
@@ -127,7 +131,7 @@ def agent_client(tmp_path: Path) -> Iterator[TestClient]:
     )
     database = Database(settings.database_url)
     Base.metadata.create_all(database.engine)
-    service = AgentService(SqlAlchemyAgentRepository(database))
+    service = AgentService(MemoryAgentRepository())
     registry = FakeSandboxRegistry()
     coordinator = AgentRunCoordinator(
         service,
@@ -150,7 +154,51 @@ def agent_client(tmp_path: Path) -> Iterator[TestClient]:
     database.dispose()
 
 
-def test_session_run_and_sse_return_only_final_contract(agent_client: TestClient) -> None:
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "给对方转账",
+        "填验 证 码",
+        "\uff11\uff12\uff13\uff14",
+        "输入123-456",
+        "test_only-" + "b" * 33,
+        "帮我找" + "aB7_-" * 6 + "yZ" + "在哪里",
+    ],
+)
+def test_sensitive_goal_is_never_echoed_or_saved(agent_client: TestClient, goal: str) -> None:
+    payload = {
+        "schema_version": "1.0",
+        "client_session_id": str(uuid4()),
+        "goal": goal,
+        "target_package": "com.example.target",
+    }
+    blocked = agent_client.post("/api/v1/agent/sessions", json=payload)
+    assert blocked.status_code == 422
+    assert blocked.json() == {"detail": {"code": "safety_stop"}}
+    # The rejected text did not reserve this id. A corrected goal is allowed.
+    payload["goal"] = "在支付宝里找公交码"
+    assert agent_client.post("/api/v1/agent/sessions", json=payload).status_code == 201
+
+
+def test_session_accepts_a_long_english_sentence_with_spaces(agent_client: TestClient) -> None:
+    response = agent_client.post(
+        "/api/v1/agent/sessions",
+        json={
+            "schema_version": "1.0",
+            "client_session_id": str(uuid4()),
+            "goal": "Please help me find the search box on this page",
+            "target_package": "com.example.target",
+        },
+    )
+    assert response.status_code == 201
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_session_run_and_sse_return_only_final_contract(
+    agent_client: TestClient, monkeypatch: pytest.MonkeyPatch, blocked: bool
+) -> None:
+    if blocked:
+        monkeypatch.setattr(FakeAgent, "decision", safety_stop())
     session_response = agent_client.post(
         "/api/v1/agent/sessions",
         json={
@@ -164,31 +212,54 @@ def test_session_run_and_sse_return_only_final_contract(agent_client: TestClient
     session = session_response.json()
     headers = {"X-Agent-Session-Token": session["access_token"]}
     image = _png_base64(8, 12)
+    turn_id = str(uuid4())
 
-    accepted = agent_client.post(
-        f"/api/v1/agent/sessions/{session['session_id']}/runs",
-        headers=headers,
-        json={
-            "schema_version": "1.0",
-            "client_turn_id": str(uuid4()),
-            "image_media_type": "image/png",
-            "screen_width": 8,
-            "screen_height": 12,
-            "screenshot_base64": image,
-        },
-    )
+    url = f"/api/v1/agent/sessions/{session['session_id']}/runs"
+    payload = {
+        "schema_version": "1.0",
+        "client_turn_id": turn_id,
+        "image_media_type": "image/png",
+        "screen_width": 8,
+        "screen_height": 12,
+        "screenshot_base64": image,
+    }
+    accepted = agent_client.post(url, headers=headers, json=payload)
     assert accepted.status_code == 202
     run_id = accepted.json()["run_id"]
 
     result = _wait_for_terminal(agent_client, run_id, headers)
-    assert result["status"] == "completed"
-    decision = cast(dict[str, object], result["result"])
-    assert decision["instruction"] == "点击中间的蓝色按钮"
+    if blocked:
+        assert result == {
+            "schema_version": "1.0",
+            "run_id": run_id,
+            "session_id": session["session_id"],
+            "status": "failed",
+            "result": None,
+            "error_code": "safety_stop",
+            "retryable": False,
+        }
+        for submitted_id in (turn_id, str(uuid4())):
+            rejected = agent_client.post(
+                url, headers=headers, json={**payload, "client_turn_id": submitted_id}
+            )
+            assert rejected.status_code == 409
+            assert rejected.json() == {"detail": "agent session is not active"}
+        assert agent_client.get(f"/api/v1/agent/runs/{run_id}", headers=headers).json() == result
+    else:
+        assert result["status"] == "completed"
+        decision = cast(dict[str, object], result["result"])
+        assert decision["instruction"] == "点击中间的蓝色按钮"
+        assert set(decision) == {"status", "instruction", "target", "confidence"}
     assert "screenshot_base64" not in result
 
+    turn = agent_client.get(
+        f"/api/v1/agent/sessions/{session['session_id']}/turns/{turn_id}", headers=headers
+    )
+    assert turn.json() == result
     events = agent_client.get(f"/api/v1/agent/runs/{run_id}/events", headers=headers)
     assert events.status_code == 200
-    assert "event: completed" in events.text
+    assert f"event: {result['status']}" in events.text
+    assert json.loads(events.text.split("data: ", 1)[1]) == result
     assert image not in events.text
 
 
@@ -295,7 +366,7 @@ def test_three_turn_session_rebuilds_text_history_and_completes(tmp_path: Path) 
     )
     database = Database(settings.database_url)
     Base.metadata.create_all(database.engine)
-    service = AgentService(SqlAlchemyAgentRepository(database))
+    service = AgentService(MemoryAgentRepository())
     registry = FakeSandboxRegistry()
     agent = SequencedAgent()
     coordinator = AgentRunCoordinator(
@@ -371,7 +442,7 @@ def test_run_can_be_cancelled_without_exposing_agent_state(tmp_path: Path) -> No
     )
     database = Database(settings.database_url)
     Base.metadata.create_all(database.engine)
-    service = AgentService(SqlAlchemyAgentRepository(database))
+    service = AgentService(MemoryAgentRepository())
     registry = FakeSandboxRegistry()
     agent = SlowAgent()
     coordinator = AgentRunCoordinator(

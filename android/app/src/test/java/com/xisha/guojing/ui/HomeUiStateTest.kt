@@ -10,6 +10,17 @@ import org.junit.Test
 
 class HomeUiStateTest {
     @Test
+    fun setup_progress_tracks_local_items_and_excludes_revoked_access() {
+        val ready = AgentClientUiState(
+            accessibilityConnected = true, entryEnabled = true, deviceSetup = DeviceSetupState.InvitationSaved,
+        )
+        assertEquals(3, HomeUiState(ready).completedItems)
+        val blocked = ready.copy(deviceSetup = DeviceSetupState.Blocked("需更换"))
+        assertEquals(2, HomeUiState(blocked).completedItems)
+        assertEquals(0, HomeUiState(blocked.copy(accessibilityConnected = false, entryEnabled = false)).completedItems)
+    }
+
+    @Test
     fun device_preparation_takes_priority_over_service_and_entry() {
         val cases = listOf(
             DeviceSetupState.Loading to PreparationAction.Loading,

@@ -5,9 +5,14 @@ from collections.abc import Sequence
 
 from guojing.domain.agent_guidance import AgentSession, GuidanceStep
 
+MAX_HISTORY_STEPS = 6
+
 
 def history_context(
-    history: Sequence[GuidanceStep], *, maximum_steps: int = 6, maximum_characters: int = 4000
+    history: Sequence[GuidanceStep],
+    *,
+    maximum_steps: int = MAX_HISTORY_STEPS,
+    maximum_characters: int = 4000,
 ) -> list[dict[str, str | int | None]]:
     if maximum_steps < 1 or maximum_characters < 1:
         raise ValueError("history limits must be positive")

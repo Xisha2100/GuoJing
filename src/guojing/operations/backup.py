@@ -14,11 +14,11 @@ from sqlalchemy import DateTime, Table, func, select
 from guojing.infrastructure.persistence.database import Database
 from guojing.infrastructure.persistence.device_repository import SqlAlchemyDeviceRepository
 from guojing.infrastructure.persistence.models import (
-    AgentSessionRecord,
     DailyUsageRecord,
     DeviceRecord,
     InvitationRecord,
     OperationsRecord,
+    RunReservationRecord,
 )
 
 TABLES = tuple(
@@ -54,7 +54,7 @@ def restore_authorization(database: Database, payload: bytes) -> None:
     if data.get("format") != 1 or set(data["tables"]) != {table.name for table in TABLES}:
         raise ValueError("unsupported backup")
     with SqlAlchemyDeviceRepository(database).transaction() as db:
-        for table in (*TABLES, AgentSessionRecord.__table__):
+        for table in (*TABLES, RunReservationRecord.__table__, OperationsRecord.__table__):
             if db.scalar(select(func.count()).select_from(table)):
                 raise ValueError("restore requires an empty database")
         for table in TABLES:

@@ -1,6 +1,7 @@
 package com.xisha.guojing.guidance
 
 import com.xisha.guojing.model.NormalizedTarget
+import kotlin.math.hypot
 import kotlin.math.min
 
 data class PixelPoint(
@@ -26,6 +27,10 @@ data class OverlayLayout(
 )
 
 class OverlayLayoutPlanner {
+    fun controlsAtTop(target: NormalizedTarget): Boolean = (target.top + target.bottom) / 2 > 0.5
+
+    fun edgeMarginDp(width: Int, height: Int): Int = if (width > height) 12 else 20
+
     fun plan(
         screenWidth: Int,
         screenHeight: Int,
@@ -36,17 +41,11 @@ class OverlayLayoutPlanner {
         viewportLeft: Int = 0,
         viewportTop: Int = 0,
         contentHeight: Float = 180f * density,
+        controlsHeight: Int = 0,
+        minimumCardHeight: Float = 0f,
     ): OverlayLayout {
         require(screenWidth > 0 && screenHeight > 0 && displayWidth > 0 && displayHeight > 0)
-        val margin = 20f * density
-        val cardHeight = min(contentHeight, screenHeight * 0.40f)
-        val card = cardRect(
-            screenWidth = screenWidth,
-            screenHeight = screenHeight,
-            targetBounds = targetBounds,
-            margin = margin,
-            height = cardHeight,
-        )
+        val margin = min(20f * density, screenWidth / 4f)
         val target = targetBounds?.toPixelRect(
             screenWidth = screenWidth,
             screenHeight = screenHeight,
@@ -56,37 +55,30 @@ class OverlayLayoutPlanner {
             viewportTop = viewportTop,
             padding = 8f * density,
         )
-        val start = target?.let {
-            PixelPoint(
-                x = card.centerX,
-                y = if (card.centerY < it.centerY) card.bottom else card.top,
-            )
-        }
-        val end = target?.let { PixelPoint(it.centerX, it.centerY) }
-        return OverlayLayout(
-            targetRect = target,
-            cardRect = card,
-            arrowStart = start,
-            arrowEnd = end,
-        )
-    }
-
-    private fun cardRect(
-        screenWidth: Int,
-        screenHeight: Int,
-        targetBounds: NormalizedTarget?,
-        margin: Float,
-        height: Float,
-    ): PixelRect {
-        val placeAtTop = targetBounds != null &&
-            (targetBounds.top + targetBounds.bottom) / 2 > 0.5
-        val top = if (placeAtTop) margin else screenHeight - margin - height
-        return PixelRect(
-            left = margin,
-            top = top,
-            right = screenWidth - margin,
-            bottom = top + height,
-        )
+        val atTop = targetBounds != null && controlsAtTop(targetBounds)
+        val edge = (edgeMarginDp(screenWidth, screenHeight) * density +
+            controlsHeight + if (controlsHeight > 0) 8f * density else 0f)
+            .coerceAtMost(screenHeight * 0.5f)
+        val space = when {
+            target == null -> screenHeight.toFloat()
+            atTop -> target.top
+            else -> screenHeight - target.bottom
+        } - edge - 10f * density
+        val cap = min(screenHeight * 0.40f, space).coerceAtLeast(minimumCardHeight)
+        val height = min(contentHeight, cap.coerceAtLeast(1f)).coerceAtMost(screenHeight - edge)
+        val top = if (atTop) edge else screenHeight - edge - height
+        val card = PixelRect(margin, top, screenWidth - margin, top + height)
+        if (target == null) return OverlayLayout(null, card, null, null)
+        val origin = PixelPoint(card.centerX, if (atTop) card.bottom else card.top)
+        // Stop outside the highlighted control so its label remains legible.
+        val end = PixelPoint(target.centerX, if (atTop) target.top - 6f * density else target.bottom + 6f * density)
+        val gap = if (atTop) end.y - origin.y else origin.y - end.y
+        if (gap < 18f * density) return OverlayLayout(target, card, null, null)
+        val dx = origin.x - end.x
+        val dy = origin.y - end.y
+        val scale = min(1f, 72f * density / hypot(dx, dy))
+        val start = PixelPoint(end.x + dx * scale, end.y + dy * scale)
+        return OverlayLayout(target, card, start, end)
     }
 
     private fun NormalizedTarget.toPixelRect(

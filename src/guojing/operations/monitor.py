@@ -7,19 +7,22 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
+from sqlalchemy import select
 
 from guojing.infrastructure.persistence.database import Database
 from guojing.infrastructure.persistence.device_repository import SqlAlchemyDeviceRepository
-from guojing.infrastructure.persistence.models import OperationsRecord
-from guojing.infrastructure.runtime import ProcessLease
+from guojing.infrastructure.persistence.models import DeviceRecord, OperationsRecord
+from guojing.infrastructure.runtime import API_SOCKET, ProcessLease
 
 
-def monitor(database: Database) -> None:
+def monitor(database: Database, *, deployed: bool = False) -> None:
     issues: list[str] = []
     accepting: bool | None = None
     try:
-        with httpx.Client(timeout=8, trust_env=False) as client:
-            response = client.get("http://127.0.0.1:8000/internal/status")
+        transport = httpx.HTTPTransport(uds=str(API_SOCKET)) if deployed else None
+        with httpx.Client(timeout=8, trust_env=False, transport=transport) as client:
+            host = "http://localhost" if deployed else "http://127.0.0.1:8000"
+            response = client.get(f"{host}/internal/status")
             response.raise_for_status()
             metrics = response.json()
         accepting = metrics["accepting"]
@@ -53,11 +56,16 @@ def monitor(database: Database) -> None:
             and now - datetime.fromisoformat(paused.value) >= timedelta(minutes=10)
         ):
             issues.append("admission_paused_too_long")
-        backup = db.get(OperationsRecord, "backup_success_at")
-        if backup is None or datetime.fromisoformat(backup.value) < now - timedelta(
-            hours=6, minutes=15
+        if db.scalar(
+            select(DeviceRecord.device_id)
+            .where(
+                DeviceRecord.revoked.is_(False),
+                DeviceRecord.expires_at > now,
+                DeviceRecord.expires_at <= now + timedelta(days=14),
+            )
+            .limit(1)
         ):
-            issues.append("backup_missing_or_stale")
+            issues.append("device_renewal_due")
         previous = db.get(OperationsRecord, "last_alarm_at")
         previous_time = datetime.fromisoformat(previous.value) if previous else None
         previous_codes = db.get(OperationsRecord, "last_alarm_codes")
@@ -70,9 +78,12 @@ def monitor(database: Database) -> None:
         ):
             if not webhook.startswith("https://"):
                 raise ValueError("alert webhook requires HTTPS")
-            with httpx.Client(timeout=10, trust_env=False) as client:
-                result = client.post(webhook, json={"service": "guojing", "issues": issues})
-                result.raise_for_status()
+            try:
+                with httpx.Client(timeout=10, trust_env=False) as client:
+                    result = client.post(webhook, json={"service": "guojing", "issues": issues})
+                    result.raise_for_status()
+            except (httpx.HTTPError, httpx.InvalidURL):
+                raise RuntimeError("monitor alert delivery failed") from None
             with SqlAlchemyDeviceRepository(database).transaction() as db:
                 db.merge(OperationsRecord(key="last_alarm_at", value=now.isoformat()))
                 # Keep the bounded status field independent of message contents.

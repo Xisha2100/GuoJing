@@ -19,7 +19,12 @@ from guojing.application.agent.ports import SandboxHandle
 from guojing.application.agent.usage import ModelUsage, current_usage
 from guojing.core.config import GuidanceEngine
 from guojing.domain.agent_guidance import AgentSession, GuidanceDecision, GuidanceStep
-from guojing.domain.guidance_policy import accept_reviewed_candidate, cannot_determine
+from guojing.domain.guidance_policy import (
+    accept_reviewed_candidate,
+    cannot_determine,
+    goal_requires_stop,
+    safety_stop,
+)
 from guojing.infrastructure.agents.harness import (
     GuidanceRejected,
     GuidanceToolGuard,
@@ -40,7 +45,11 @@ from guojing.infrastructure.agents.prompts import (
     language_prompt,
 )
 from guojing.infrastructure.agents.usage_callback import UsageCallback
-from guojing.infrastructure.agents.validation import FixedDelegationGuard, require_fixed_subagents
+from guojing.infrastructure.agents.validation import (
+    FixedDelegationGuard,
+    SafetyStopRequired,
+    require_fixed_subagents,
+)
 from guojing.infrastructure.agents.workflow import PROMPT_VERSION, bounded_guidance, image_message
 
 
@@ -89,6 +98,9 @@ class DeepGuidanceAgent:
         usage.prompt_version = (
             PROMPT_VERSION if self._engine is GuidanceEngine.BOUNDED else "legacy-2"
         )
+        if goal_requires_stop(session.goal):
+            usage.rejection = "goal_policy"
+            return safety_stop()
         image_url = f"data:{image_media_type};base64,{base64.b64encode(screenshot).decode('ascii')}"
         # Includes all nodes, repairs and exceptions; global tracing cannot opt a run in.
         with tracing_context(enabled=False):
@@ -113,6 +125,9 @@ class DeepGuidanceAgent:
                     backend=cast(SandboxBackendProtocol, sandbox),
                     usage=usage,
                 )
+            except SafetyStopRequired as stop:
+                usage.rejection = str(stop)
+                return safety_stop()
             except (GuidanceRejected, ValidationError, StructuredOutputError):
                 # Model refusal/invalid output is a normal inability to guide. Transport,
                 # cancellation and the shared call budget remain run-level failures.

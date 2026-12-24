@@ -21,9 +21,9 @@ from guojing.core.config import AppEnvironment, GuidanceEngine, Settings
 from guojing.domain.agent_guidance import AgentSession, GuidanceDecision, GuidanceStep
 from guojing.domain.device_access import AccessDenied
 from guojing.infrastructure.agents.deep_guidance_agent import DeepGuidanceAgent
-from guojing.infrastructure.persistence.agent_repository import SqlAlchemyAgentRepository
 from guojing.infrastructure.persistence.database import Database
 from guojing.infrastructure.persistence.device_repository import SqlAlchemyDeviceRepository
+from guojing.infrastructure.persistence.memory_agent_repository import MemoryAgentRepository
 from guojing.infrastructure.runtime import ProcessLease, database_ready
 from guojing.infrastructure.sandbox.docker_backend import (
     DockerSandboxFactory,
@@ -66,10 +66,10 @@ def create_app(
         device_limit=app_settings.device_daily_limit,
         global_limit=app_settings.global_daily_limit,
     )
-    deployed = app_settings.environment in {AppEnvironment.PRODUCTION, AppEnvironment.STAGING}
+    deployed = app_settings.deployed
     if agent_service is None:
         agent_service = AgentService(
-            SqlAlchemyAgentRepository(database),
+            MemoryAgentRepository(),
             session_ttl=timedelta(hours=app_settings.agent_session_ttl_hours),
         )
     if visual_agent is None:
@@ -137,6 +137,14 @@ def create_app(
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
         lease.acquire()
         try:
+            if app_settings.environment is not AppEnvironment.TEST and not await run_db(
+                database_ready,
+                database,
+                lease.directory,
+                app_settings.minimum_free_disk_bytes,
+                check_schema=True,
+            ):
+                raise RuntimeError("family database schema is not ready")
             if isinstance(sandbox_registry, DockerSandboxRegistry):
                 try:
                     await sandbox_registry.start()
@@ -166,7 +174,7 @@ def create_app(
         redoc_url=None if deployed else "/redoc",
         openapi_url=None if deployed else "/openapi.json",
     )
-    application.add_middleware(AgentSecurityMiddleware)
+    application.add_middleware(AgentSecurityMiddleware, deployed=deployed)
     application.add_exception_handler(AccessDenied, handle_access_error)
     application.add_exception_handler(RequestValidationError, handle_request_validation_error)
     application.state.device_access = access

@@ -42,6 +42,7 @@ data class StoredAgentSession(
     val displayHeight: Int?,
     val rotation: Int?,
     val pendingTurnId: UUID? = null,
+    val stopped: SessionStop? = null,
 )
 
 interface ActiveSessionStore {
@@ -96,6 +97,7 @@ class EncryptedActiveSessionStore(context: Context) : ActiveSessionStore {
         put("display_height", value.displayHeight)
         put("rotation", value.rotation)
         put("pending_turn_id", value.pendingTurnId?.toString())
+        put("stopped", value.stopped?.name)
         value.lastDecision?.let { decision ->
             put(
                 "last_decision",
@@ -151,6 +153,7 @@ class EncryptedActiveSessionStore(context: Context) : ActiveSessionStore {
             displayHeight = root.intOrNull("display_height"),
             rotation = root.intOrNull("rotation"),
             pendingTurnId = root.stringOrNull("pending_turn_id")?.let(UUID::fromString),
+            stopped = root.stringOrNull("stopped")?.let(SessionStop::valueOf),
         )
     }
 

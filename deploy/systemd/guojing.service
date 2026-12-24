@@ -1,5 +1,5 @@
 [Unit]
-Description=GuoJing pilot API (single process)
+Description=GuoJing family API (one process, restricted Unix socket)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=120
@@ -8,11 +8,16 @@ StartLimitBurst=3
 [Service]
 Type=simple
 User=guojing
-Group=guojing
+Group=guojing-proxy
+SupplementaryGroups=guojing
+RuntimeDirectory=guojing
+RuntimeDirectoryMode=0750
 WorkingDirectory=/opt/guojing/current
 EnvironmentFile=/etc/guojing/production.env
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/guojing/current/.venv/bin/uvicorn guojing.main:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --proxy-headers --forwarded-allow-ips=127.0.0.1 --timeout-graceful-shutdown 10
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStartPre=/usr/bin/awk 'NR > 1 {exit 1}' /proc/swaps
+ExecStartPre=/usr/bin/awk '/^[|]/ {exit 1}' /proc/sys/kernel/core_pattern
+ExecStart=/opt/guojing/current/.venv/bin/python -m guojing.operations.serve
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=20
@@ -20,11 +25,13 @@ KillSignal=SIGTERM
 UMask=0077
 LimitCORE=0
 NoNewPrivileges=yes
-PrivateTmp=yes
+TemporaryFileSystem=/tmp:rw,nosuid,nodev,noexec,noswap,size=64M,mode=1777
 ProtectSystem=strict
-ProtectHome=yes
-ReadWritePaths=/var/lib/guojing/data
+# Leave the legacy engine's rootless socket visible under /run/user/<uid>.
+ProtectHome=read-only
+ReadWritePaths=/var/lib/guojing/family
 MemoryMax=1800M
+MemorySwapMax=0
 TasksMax=128
 
 [Install]

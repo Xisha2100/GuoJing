@@ -5,11 +5,13 @@ from datetime import UTC, datetime
 from typing import Any, cast, overload
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import bindparam, delete, func, select, text, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from guojing.domain.agent_guidance import (
+    SAFETY_STOP_CODE,
     AgentRun,
     AgentRunStatus,
     AgentSession,
@@ -26,6 +28,13 @@ from guojing.infrastructure.persistence.models import (
     AgentSessionRecord,
     GuidanceStepRecord,
     RunReservationRecord,
+)
+
+_RECENT_STEPS = (
+    select(GuidanceStepRecord)
+    .where(GuidanceStepRecord.session_id == bindparam("session_id"))
+    .order_by(GuidanceStepRecord.step_number.desc())
+    .limit(bindparam("step_limit"))
 )
 
 
@@ -85,6 +94,10 @@ class SqlAlchemyAgentRepository:
 
     def create_run(self, run: AgentRun) -> bool:
         with self._database.new_session() as db:
+            if self._database.engine.dialect.name == "sqlite":
+                db.execute(text("BEGIN IMMEDIATE"))
+            if not _accepting_runs(db, run.session_id):
+                return False
             db.add(_run_record(run))
             try:
                 db.commit()
@@ -122,37 +135,60 @@ class SqlAlchemyAgentRepository:
             )
             if current.status in {"completed", "failed", "cancelled"} and not retry:
                 return
+            if retry and not _accepting_runs(db, run.session_id):
+                return
             db.merge(_run_record(run))
             db.commit()
 
-    def list_steps(self, session_id: UUID) -> list[GuidanceStep]:
+    def list_steps(self, session_id: UUID, *, limit: int) -> list[GuidanceStep]:
+        if limit < 1:
+            raise ValueError("step limit must be positive")
         with self._database.new_session() as db:
             records = db.scalars(
-                select(GuidanceStepRecord)
-                .where(GuidanceStepRecord.session_id == str(session_id))
-                .order_by(GuidanceStepRecord.step_number)
+                _RECENT_STEPS, {"session_id": str(session_id), "step_limit": limit}
             ).all()
-            return [_to_step(record) for record in records]
+            return [_to_step(record) for record in reversed(records)]
 
     def add_step(self, step: GuidanceStep) -> None:
         with self._database.new_session() as db:
             db.add(_step_record(step))
             db.commit()
 
-    def complete_run(self, run: AgentRun, step: GuidanceStep, session: AgentSession) -> None:
+    def complete_run(self, run: AgentRun, step: GuidanceStep | None, session: AgentSession) -> None:
+        if step is None and not (
+            run.status is AgentRunStatus.FAILED
+            and run.error_code == SAFETY_STOP_CODE
+            and not run.retryable
+            and run.result is None
+            and session.status is AgentSessionStatus.CLOSED
+        ):
+            raise ValueError("only a safety stop can omit a guidance step")
         with self._database.new_session() as db, db.begin():
             if self._database.engine.dialect.name == "sqlite":
                 db.execute(text("BEGIN IMMEDIATE"))
-            current_run = db.get(AgentRunRecord, str(run.run_id))
-            current_session = db.get(AgentSessionRecord, str(session.session_id))
+            current_session = db.get(
+                AgentSessionRecord, str(session.session_id), with_for_update=True
+            )
+            current_run = db.get(AgentRunRecord, str(run.run_id), with_for_update=True)
             if (
                 current_run is None
                 or current_run.status in {"completed", "failed", "cancelled"}
                 or current_session is None
                 or current_session.status != "active"
+                or current_run.session_id != current_session.session_id
+                or run.session_id != session.session_id
             ):
                 return
             db.merge(_run_record(run))
+            if step is None:
+                # Preserve the authoritative step counter, even with a stale caller snapshot.
+                current_session.status = session.status.value
+                current_session.sandbox_id = None
+                current_session.updated_at = session.updated_at
+                # Flush the failed turn before cancelling all remaining unfinished turns.
+                db.flush()
+                _cancel_incomplete_runs(db, session.session_id, session.updated_at)
+                return
             db.add(_step_record(step))
             db.merge(_session_record(session))
 
@@ -192,22 +228,35 @@ class SqlAlchemyAgentRepository:
             return int(cast(CursorResult[Any], result).rowcount or 0)
 
     def cancel_incomplete_runs(self, session_id: UUID, *, completed_at: datetime) -> int:
-        with self._database.new_session() as db:
-            result = db.execute(
-                update(AgentRunRecord)
-                .where(
-                    AgentRunRecord.session_id == str(session_id),
-                    AgentRunRecord.status.in_(["queued", "running"]),
-                )
-                .values(
-                    status=AgentRunStatus.CANCELLED.value,
-                    error_code="cancelled",
-                    retryable=False,
-                    completed_at=completed_at,
-                )
-            )
-            db.commit()
-            return int(cast(CursorResult[Any], result).rowcount or 0)
+        with self._database.new_session() as db, db.begin():
+            return _cancel_incomplete_runs(db, session_id, completed_at)
+
+
+def _accepting_runs(db: Session, session_id: UUID) -> bool:
+    """Serialize admission with the transaction that may be closing this session."""
+    status = db.scalar(
+        select(AgentSessionRecord.status)
+        .where(AgentSessionRecord.session_id == str(session_id))
+        .with_for_update()
+    )
+    return status == AgentSessionStatus.ACTIVE.value
+
+
+def _cancel_incomplete_runs(db: Session, session_id: UUID, completed_at: datetime) -> int:
+    result = db.execute(
+        update(AgentRunRecord)
+        .where(
+            AgentRunRecord.session_id == str(session_id),
+            AgentRunRecord.status.in_(["queued", "running"]),
+        )
+        .values(
+            status=AgentRunStatus.CANCELLED.value,
+            error_code="cancelled",
+            retryable=False,
+            completed_at=completed_at,
+        )
+    )
+    return int(cast(CursorResult[Any], result).rowcount or 0)
 
 
 def _session_record(value: AgentSession) -> AgentSessionRecord:

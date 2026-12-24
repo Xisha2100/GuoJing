@@ -1,11 +1,26 @@
 """Ports owned by the visual guidance application layer."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 from uuid import UUID
 
 from guojing.domain.agent_guidance import AgentRun, AgentSession, GuidanceDecision, GuidanceStep
+
+
+class TurnUnavailable(LookupError):
+    """An accepted turn has been retired and must never be submitted again."""
+
+
+@runtime_checkable
+class SessionCache(Protocol):
+    """In-process operations that never perform I/O or wait for queued work."""
+
+    clock: Callable[[], datetime]
+
+    def accept_submission(self, run: AgentRun) -> bool: ...
+
+    def clear(self) -> None: ...
 
 
 class SandboxHandle(Protocol):
@@ -32,11 +47,15 @@ class AgentRepository(Protocol):
 
     def update_run(self, run: AgentRun) -> None: ...
 
-    def list_steps(self, session_id: UUID) -> Sequence[GuidanceStep]: ...
+    def list_steps(self, session_id: UUID, *, limit: int) -> Sequence[GuidanceStep]:
+        """Return the most recent steps in chronological order."""
+        ...
 
     def add_step(self, step: GuidanceStep) -> None: ...
 
-    def complete_run(self, run: AgentRun, step: GuidanceStep, session: AgentSession) -> None: ...
+    def complete_run(self, run: AgentRun, step: GuidanceStep | None, session: AgentSession) -> None:
+        """Commit the result and session together. Only safety stops omit a step."""
+        ...
 
     def purge_expired(self, now: datetime) -> list[UUID]: ...
 

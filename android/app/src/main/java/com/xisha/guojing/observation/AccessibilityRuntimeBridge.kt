@@ -13,6 +13,7 @@ interface ScreenCapturePort {
     val connected: StateFlow<Boolean>
 
     fun isTargetCurrent(app: TargetApp): Boolean
+    fun canRestart(app: TargetApp): Boolean
 
     suspend fun capture(targetPackage: String): CapturedScreen
 
@@ -25,9 +26,11 @@ interface ScreenCapturePort {
 }
 
 internal interface AccessibilityHost {
+    fun setSpeechAvailable(available: Boolean)
     fun showMessage(message: String)
     fun showSpeechRange(start: Int, end: Int)
     fun isTargetCurrent(app: TargetApp): Boolean
+    fun canRestart(app: TargetApp): Boolean
 
     suspend fun capture(targetPackage: String): CapturedScreen
 
@@ -49,11 +52,13 @@ object AccessibilityRuntimeBridge : ScreenCapturePort, GuidanceOverlayPort, Over
 
     private var host: AccessibilityHost? = null
     private var actions: OverlayActions? = null
-    private var desired: OverlayPresentation = OverlayPresentation.Entry
+    private var speechAvailable = true
+    private var desired: OverlayPresentation = OverlayPresentation.Hidden
 
     internal fun attach(host: AccessibilityHost) {
         this.host = host
         mutableConnected.value = true
+        host.setSpeechAvailable(speechAvailable)
         host.present(desired, this)
     }
 
@@ -65,6 +70,12 @@ object AccessibilityRuntimeBridge : ScreenCapturePort, GuidanceOverlayPort, Over
 
     fun setActions(actions: OverlayActions) {
         this.actions = actions
+    }
+
+    override fun setSpeechAvailable(available: Boolean) {
+        if (speechAvailable == available) return
+        speechAvailable = available
+        host?.setSpeechAvailable(available)
     }
 
     override fun showSpeechRange(start: Int, end: Int) {
@@ -79,11 +90,16 @@ object AccessibilityRuntimeBridge : ScreenCapturePort, GuidanceOverlayPort, Over
         actions?.onStartInApp(app, goal)
     }
 
+    override fun onPageChanged() {
+        actions?.onPageChanged()
+    }
+
     override fun onTargetLeft() {
         actions?.onTargetLeft()
     }
 
     override fun isTargetCurrent(app: TargetApp) = host?.isTargetCurrent(app) == true
+    override fun canRestart(app: TargetApp) = host?.canRestart(app) == true
 
     override suspend fun capture(targetPackage: String): CapturedScreen =
         requireNotNull(host) { "Accessibility service is not connected" }

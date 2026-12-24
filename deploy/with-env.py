@@ -5,5 +5,7 @@ import sys
 
 from dotenv import load_dotenv
 
-load_dotenv("/etc/guojing/production.env", override=True)
+# The migration and CLI processes create the initial database and journal, too.
+os.umask(0o077)
+load_dotenv("/etc/guojing/production.env", override=True, interpolate=False)
 os.execv(sys.argv[1], sys.argv[1:])

@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from guojing.application.agent.io import run_db
 from guojing.application.device_access import DeviceAccessService
+from guojing.domain.device_access import AccessDenied
 
 router = APIRouter(prefix="/api/v1/devices", tags=["device admission"])
 
@@ -29,6 +30,9 @@ class ActivationResponse(BaseModel):
 
 @router.post("/activate", response_model=ActivationResponse)
 async def activate(payload: ActivationRequest, request: Request) -> ActivationResponse:
+    verified = request.state.verified_installation
+    if verified is not None and verified != payload.installation_id:
+        raise AccessDenied("installation_denied")
     access = cast(DeviceAccessService, request.app.state.device_access)
     device = await run_db(
         access.activate, payload.invitation_code, payload.installation_id, payload.device_secret
